@@ -604,7 +604,7 @@ pub(crate) fn handle_missing_texture_review_click(app: &mut AppState, mouse: Vec
         }
     }
     if !is_mouse_button_pressed(MouseButton::Left) {
-        return missing_texture_review_contains(mouse);
+        return false;
     }
 
     let selected_item = selected_missing_texture_review_item(app).cloned();
@@ -629,7 +629,12 @@ pub(crate) fn handle_missing_texture_review_click(app: &mut AppState, mouse: Vec
                 if !missing_texture_review_texture_action_rect(row_rect, missing).contains(mouse) {
                     continue;
                 }
-                app.selected = item.placement_index;
+                if !is_live_element(app, item.placement_index) {
+                    app.status_message =
+                        "That placement is no longer live; refresh the review".to_string();
+                    return true;
+                }
+                select_element(app, item.placement_index);
                 if missing {
                     find_missing_texture_for_selected_definition(app, &entry.texture_name);
                 } else if entry.texture_id != 0 {

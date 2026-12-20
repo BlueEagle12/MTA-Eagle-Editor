@@ -1,5 +1,6 @@
 use super::super::*;
 
+#[derive(Clone, Copy)]
 pub(crate) struct Glyph {
     pub(crate) source: Option<Rect>, // None for whitespace / empty glyphs
     pub(crate) w: f32,               // bitmap size, in raster pixels
@@ -11,9 +12,23 @@ pub(crate) struct Glyph {
 
 pub(crate) struct UiFont {
     pub(crate) atlas: Texture2D,
+    pub(crate) ascii_glyphs: [Option<Glyph>; 128],
+    pub(crate) fallback_glyph: Option<Glyph>,
     pub(crate) glyphs: HashMap<char, Glyph>,
     pub(crate) raster_px: f32,
     pub(crate) space_advance: f32,
+}
+
+impl UiFont {
+    #[inline]
+    pub(crate) fn lookup_glyph(&self, ch: char) -> Option<Glyph> {
+        let code = ch as u32;
+        if code < 128 {
+            self.ascii_glyphs[code as usize].or(self.fallback_glyph)
+        } else {
+            self.glyphs.get(&ch).copied().or(self.fallback_glyph)
+        }
+    }
 }
 
 pub(crate) static FONT_REGULAR: OnceLock<UiFont> = OnceLock::new();
@@ -60,6 +75,7 @@ pub(crate) fn build_font(font_bytes: &[u8], raster_px: f32) -> Option<UiFont> {
     }
 
     let mut glyphs = HashMap::new();
+    let mut ascii_glyphs = [None; 128];
     for (idx, (ch, metrics, bitmap)) in raw.into_iter().enumerate() {
         let cell_x = (idx % cols) * max_w;
         let cell_y = (idx / cols) * max_h;
@@ -80,23 +96,27 @@ pub(crate) fn build_font(font_bytes: &[u8], raster_px: f32) -> Option<UiFont> {
         } else {
             None
         };
-        glyphs.insert(
-            ch,
-            Glyph {
-                source,
-                // include the 1px border so dest size matches the padded texture
-                w: (metrics.width + 2) as f32,
-                h: (metrics.height + 2) as f32,
-                bearing_x: metrics.xmin as f32 - 1.0,
-                top: (metrics.height as i32 + metrics.ymin) as f32 + 1.0,
-                advance: metrics.advance_width,
-            },
-        );
+        let glyph = Glyph {
+            source,
+            // include the 1px border so dest size matches the padded texture
+            w: (metrics.width + 2) as f32,
+            h: (metrics.height + 2) as f32,
+            bearing_x: metrics.xmin as f32 - 1.0,
+            top: (metrics.height as i32 + metrics.ymin) as f32 + 1.0,
+            advance: metrics.advance_width,
+        };
+        if (ch as u32) < 128 {
+            ascii_glyphs[ch as usize] = Some(glyph);
+        }
+        glyphs.insert(ch, glyph);
     }
+    let fallback_glyph = ascii_glyphs[b'?' as usize];
     let atlas = Texture2D::from_rgba8(atlas_w as u16, atlas_h as u16, &rgba);
     atlas.set_filter(FilterMode::Linear);
     Some(UiFont {
         atlas,
+        ascii_glyphs,
+        fallback_glyph,
         glyphs,
         raster_px,
         space_advance,
@@ -152,7 +172,7 @@ pub(crate) fn ui_text_size_to_fit(text: &str, preferred_size: u16, max_width: f3
 pub(crate) fn glyph_advance(font: &UiFont, ch: char, scale: f32) -> f32 {
     if ch == '\t' {
         font.space_advance * scale * 4.0
-    } else if let Some(g) = font.glyphs.get(&ch).or_else(|| font.glyphs.get(&'?')) {
+    } else if let Some(g) = font.lookup_glyph(ch) {
         g.advance * scale
     } else {
         font.space_advance * scale
@@ -188,8 +208,7 @@ pub(crate) fn draw_ui_text(
             pen += font.space_advance * scale * 4.0;
             continue;
         }
-        let glyph = font.glyphs.get(&ch).or_else(|| font.glyphs.get(&'?'));
-        if let Some(g) = glyph {
+        if let Some(g) = font.lookup_glyph(ch) {
             if let Some(source) = g.source {
                 draw_texture_ex(
                     &font.atlas,
@@ -210,6 +229,24 @@ pub(crate) fn draw_ui_text(
     }
 }
 
+#[inline]
+fn draw_quarter_circle(cx: f32, cy: f32, r: f32, sx: f32, sy: f32, color: Color) {
+    // 4-segment quarter-circle arc (cos/sin at 0, 22.5, 45, 67.5, 90 degrees).
+    const ARC: [(f32, f32); 5] = [
+        (1.0, 0.0),
+        (0.9238795, 0.38268343),
+        (0.70710677, 0.70710677),
+        (0.38268343, 0.9238795),
+        (0.0, 1.0),
+    ];
+    let center = vec2(cx, cy);
+    for pair in ARC.windows(2) {
+        let p0 = vec2(cx + pair[0].0 * r * sx, cy + pair[0].1 * r * sy);
+        let p1 = vec2(cx + pair[1].0 * r * sx, cy + pair[1].1 * r * sy);
+        draw_triangle(center, p0, p1, color);
+    }
+}
+
 /// Filled rounded rectangle (macroquad has no native primitive for this).
 pub(crate) fn draw_rrect(x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
     if w <= 0.0 || h <= 0.0 {
@@ -223,10 +260,10 @@ pub(crate) fn draw_rrect(x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
     draw_rectangle(x + r, y, w - 2.0 * r, h, color);
     draw_rectangle(x, y + r, r, h - 2.0 * r, color);
     draw_rectangle(x + w - r, y + r, r, h - 2.0 * r, color);
-    draw_circle(x + r, y + r, r, color);
-    draw_circle(x + w - r, y + r, r, color);
-    draw_circle(x + r, y + h - r, r, color);
-    draw_circle(x + w - r, y + h - r, r, color);
+    draw_quarter_circle(x + r, y + r, r, -1.0, -1.0, color);
+    draw_quarter_circle(x + w - r, y + r, r, 1.0, -1.0, color);
+    draw_quarter_circle(x + r, y + h - r, r, -1.0, 1.0, color);
+    draw_quarter_circle(x + w - r, y + h - r, r, 1.0, 1.0, color);
 }
 
 /// Rounded rectangle with a 1px-ish border, drawn as border underneath fill.
@@ -504,9 +541,10 @@ pub(crate) fn draw_raw_texture_quads(textures: &[(u32, Rect)]) {
     if textures.is_empty() {
         return;
     }
-    let mut internal = unsafe { get_internal_gl() };
-    internal.flush();
-    drop(internal);
+    {
+        let mut internal = unsafe { get_internal_gl() };
+        internal.flush();
+    }
     unsafe {
         let mut previous_program = 0i32;
         let mut previous_array_buffer = 0i32;

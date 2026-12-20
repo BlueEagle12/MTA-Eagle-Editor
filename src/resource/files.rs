@@ -2383,12 +2383,44 @@ pub(crate) fn save_project_lights(root: &Path, lights: &[EditorLight]) -> Result
     update_eagle_scene_section(root, SECTION_LIGHTS, lights_section_value(lights))
 }
 
-pub(crate) fn load_lights_xml(path: &Path, attr_re: &Regex) -> Result<Vec<EditorLight>, String> {
+pub(crate) fn parse_xml_tags(
+    text: &str,
+    allowed_tags: &[&str],
+) -> Vec<(String, BTreeMap<String, String>)> {
+    let mut reader = quick_xml::Reader::from_str(text);
+    reader.config_mut().check_end_names = false;
+    let mut out = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if !allowed_tags
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(&tag))
+                {
+                    continue;
+                }
+                let mut attrs = BTreeMap::new();
+                for attr in e.attributes().flatten() {
+                    let key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+                    let Ok(val) = attr.decode_and_unescape_value(reader.decoder()) else {
+                        continue;
+                    };
+                    attrs.insert(key, val.into_owned());
+                }
+                out.push((tag, attrs));
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+pub(crate) fn load_lights_xml(path: &Path, _attr_re: &Regex) -> Result<Vec<EditorLight>, String> {
     let text = fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
-    let tag_re = Regex::new(r#"(?i)<light\s+([^>]*)/?>"#).unwrap();
     let mut lights = Vec::new();
-    for cap in tag_re.captures_iter(&text) {
-        let attrs = parse_attrs(&cap[1], attr_re);
+    for (_tag, attrs) in parse_xml_tags(&text, &["light"]) {
         lights.push(light_from_attrs(&attrs, lights.len()));
     }
     if lights.is_empty() {
@@ -2516,9 +2548,8 @@ pub(crate) fn parse_eagle_zones(root: &Path) -> (Vec<String>, EagleZoneOffsets) 
 pub(crate) fn parse_definitions(
     root: &Path,
     zones: &[String],
-    attr_re: &Regex,
+    _attr_re: &Regex,
 ) -> HashMap<String, Definition> {
-    let tag_re = Regex::new(r#"(?i)<(definition|override)\s+([^>]*)/?>"#).unwrap();
     let mut defs = HashMap::new();
     for zone in zones {
         if !is_safe_zone_name(zone) {
@@ -2530,9 +2561,7 @@ pub(crate) fn parse_definitions(
                 .join(format!("{zone}.definition")),
         )
         .unwrap_or_default();
-        for cap in tag_re.captures_iter(&text) {
-            let tag = cap[1].to_ascii_lowercase();
-            let mut attrs = parse_attrs(&cap[2], attr_re);
+        for (tag, mut attrs) in parse_xml_tags(&text, &["definition", "override"]) {
             if let Some(id) = attrs.get("id").cloned() {
                 if tag == "override" {
                     let explicit_attrs = attrs
@@ -3185,9 +3214,8 @@ pub(crate) fn parse_placements(
     root: &Path,
     zones: &[String],
     defs: &HashMap<String, Definition>,
-    attr_re: &Regex,
+    _attr_re: &Regex,
 ) -> Vec<Placement> {
-    let tag_re = Regex::new(r#"(?i)<(building|object|scenery)\s+([^>]*)>"#).unwrap();
     let mut placements = Vec::new();
     for zone in zones {
         if !is_safe_zone_name(zone) {
@@ -3195,8 +3223,7 @@ pub(crate) fn parse_placements(
         }
         let text = fs::read_to_string(root.join("zones").join(zone).join(format!("{zone}.map")))
             .unwrap_or_default();
-        for cap in tag_re.captures_iter(&text) {
-            let attrs = parse_attrs(&cap[2], attr_re);
+        for (tag, attrs) in parse_xml_tags(&text, &["building", "object", "scenery"]) {
             let Some(id) = attrs.get("id") else { continue };
             let dff = defs
                 .get(id)
@@ -3207,7 +3234,7 @@ pub(crate) fn parse_placements(
                 id: id.clone(),
                 dff,
                 zone: zone.clone(),
-                tag: cap[1].to_ascii_lowercase(),
+                tag,
                 attrs: attrs.clone(),
                 pos: V3 {
                     x: attrf(&attrs, "posX"),

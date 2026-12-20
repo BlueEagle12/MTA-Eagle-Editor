@@ -341,10 +341,16 @@ pub(crate) fn validation_list_item(
         }
         ValidationListKind::Warnings => {
             if index < summary.missing_col_attrs.len() {
+                let id = &summary.missing_col_attrs[index];
+                let key = if lower(id).ends_with(".col") {
+                    id.clone()
+                } else {
+                    format!("{id}.col")
+                };
                 return Some(ValidationItem {
                     kind: MissingAssetKind::Col,
-                    key: summary.missing_col_attrs[index].clone(),
-                    label: format!("{} has no COL", summary.missing_col_attrs[index]),
+                    key,
+                    label: format!("{id} has no COL"),
                 });
             }
             index -= summary.missing_col_attrs.len();
@@ -365,7 +371,7 @@ pub(crate) fn validation_list_item(
                     .get(index)
                     .map(|warning| ValidationItem {
                         kind: MissingAssetKind::Txd,
-                        key: warning.clone(),
+                        key: warning.split(':').next().unwrap_or(warning).trim().to_string(),
                         label: warning.clone(),
                     });
             }
@@ -391,7 +397,14 @@ pub(crate) fn validation_list_item(
                     .get(index)
                     .map(|warning| ValidationItem {
                         kind: MissingAssetKind::Col,
-                        key: warning.clone(),
+                        key: warning
+                            .strip_prefix("WARN COL ")
+                            .unwrap_or(warning)
+                            .split(':')
+                            .next()
+                            .unwrap_or(warning)
+                            .trim()
+                            .to_string(),
                         label: warning.clone(),
                     });
             }
@@ -401,7 +414,15 @@ pub(crate) fn validation_list_item(
                 .get(index)
                 .map(|warning| ValidationItem {
                     kind: MissingAssetKind::Dff,
-                    key: warning.clone(),
+                    key: warning
+                        .strip_prefix("BREAKABLE ")
+                        .or_else(|| warning.strip_prefix("PHYSICS "))
+                        .unwrap_or(warning)
+                        .split(':')
+                        .next()
+                        .unwrap_or(warning)
+                        .trim()
+                        .to_string(),
                     label: warning.clone(),
                 })
         }
@@ -1452,6 +1473,13 @@ pub(crate) fn handle_validation_click(app: &mut AppState, mouse: Vec2) -> bool {
             }
         }
     }
+    if (app.dff_repair_menu_open || app.asset_optimization_menu_open)
+        && is_key_pressed(KeyCode::Escape)
+    {
+        app.dff_repair_menu_open = false;
+        app.asset_optimization_menu_open = false;
+        return true;
+    }
     let left_clicked = is_mouse_button_pressed(MouseButton::Left);
     if app.dff_repair_menu_open && left_clicked {
         if validation_action_anchor_rect(ValidationActionCategory::Repair, 4).contains(mouse) {
@@ -1609,7 +1637,10 @@ pub(crate) fn handle_validation_click(app: &mut AppState, mouse: Vec2) -> bool {
             }
         }
     }
-    false
+    validation_panel_rect().contains(mouse)
+        && (is_mouse_button_pressed(MouseButton::Left)
+            || is_mouse_button_pressed(MouseButton::Right)
+            || is_mouse_button_pressed(MouseButton::Middle))
 }
 
 #[cfg(test)]

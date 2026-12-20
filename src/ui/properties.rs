@@ -129,7 +129,12 @@ pub(crate) fn inspector_scroll_from_pointer(app: &AppState, mouse: Vec2) -> f32 
 }
 
 fn properties_scrollbar_view_rect(app: &AppState) -> Rect {
-    if app.active_tab == AppTab::Preview && app.properties_tab == PropertiesTab::Settings {
+    if app.active_tab == AppTab::Preview
+        && matches!(
+            app.properties_tab,
+            PropertiesTab::Element | PropertiesTab::Settings
+        )
+    {
         properties_content_rect()
     } else {
         inspector_panel_content_rect()
@@ -137,7 +142,12 @@ fn properties_scrollbar_view_rect(app: &AppState) -> Rect {
 }
 
 fn properties_scrollbar_track_rect(app: &AppState) -> Rect {
-    if app.active_tab == AppTab::Preview && app.properties_tab == PropertiesTab::Settings {
+    if app.active_tab == AppTab::Preview
+        && matches!(
+            app.properties_tab,
+            PropertiesTab::Element | PropertiesTab::Settings
+        )
+    {
         let view = properties_content_rect();
         Rect::new(view.x + view.w - 5.0, view.y + 4.0, 3.0, view.h - 8.0)
     } else {
@@ -150,7 +160,7 @@ pub(crate) fn properties_scroll_max(app: &AppState) -> f32 {
         return 0.0;
     }
     if app.active_tab == AppTab::LodAudit {
-        return lod_audit_scroll_max(app);
+        return 0.0;
     }
     if app.active_tab == AppTab::TextureReview {
         return 0.0;
@@ -2199,9 +2209,9 @@ pub(crate) fn draw_native_model_dropdown(app: &AppState) {
         &ellipsize_width(&value, 16, rect.w - 58.0),
         rect.x + 10.0,
         rect.y + 20.0,
-        if app.native_model_dropdown_open && app.native_model_dropdown_search.is_empty() {
-            ui_muted()
-        } else if readonly {
+        if (app.native_model_dropdown_open && app.native_model_dropdown_search.is_empty())
+            || readonly
+        {
             ui_muted()
         } else {
             WHITE
@@ -3167,6 +3177,11 @@ pub(crate) fn draw_inspector(app: &AppState) {
         PropertiesTab::History => draw_properties_history(app, x, y),
     }
     end_ui_clip();
+    if app.properties_tab == PropertiesTab::Element {
+        draw_physics_root_dropdown_popup(app);
+        draw_native_model_dropdown_popup(app);
+        draw_txd_dropdown_popup(app);
+    }
     let right_x = screen_width() - right_panel_width();
     let panel_bottom = rect.y + rect.h;
     let status_top = screen_height() - STATUS_H;
@@ -3299,6 +3314,25 @@ pub(crate) fn draw_element_properties(app: &AppState, x: f32, _y: f32) {
             info_y + 420.0,
             ui_dim(),
         );
+        let max_scroll = element_panel_max_scroll(&layout);
+        if max_scroll > 0.0 {
+            let content = layout.content;
+            let track = Rect::new(
+                content.x + content.w - 5.0,
+                content.y + 4.0,
+                3.0,
+                content.h - 8.0,
+            );
+            if let Some(metrics) = scrollbar_metrics(
+                track,
+                content.h,
+                layout.content_height,
+                24.0,
+                app.properties_scroll,
+            ) {
+                draw_scrollbar(metrics, scrollbar_visual_state(track, app.inspector_scroll_drag));
+            }
+        }
         return;
     }
     if let Some(p) = app.placements.get(app.selected) {
@@ -4104,12 +4138,9 @@ pub(crate) fn draw_element_properties(app: &AppState, x: f32, _y: f32) {
             24.0,
             app.properties_scroll,
         ) {
-            draw_scrollbar(metrics, scrollbar_visual_state(track, false));
+            draw_scrollbar(metrics, scrollbar_visual_state(track, app.inspector_scroll_drag));
         }
     }
-    draw_physics_root_dropdown_popup(app);
-    draw_native_model_dropdown_popup(app);
-    draw_txd_dropdown_popup(app);
 }
 
 pub(crate) fn draw_properties_settings(app: &AppState, _x: f32, _y: f32) {
@@ -4538,9 +4569,10 @@ pub(crate) fn save_project_thumbnail(app: &mut AppState, viewport: Rect) {
         }
     }
     draw_scene(app, viewport);
-    let mut internal = unsafe { get_internal_gl() };
-    internal.flush();
-    drop(internal);
+    {
+        let mut internal = unsafe { get_internal_gl() };
+        internal.flush();
+    }
     unsafe {
         gl::Finish();
     }

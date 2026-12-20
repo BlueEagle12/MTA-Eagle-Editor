@@ -507,6 +507,157 @@ fn editing_mesh_shortcuts_blocked_by_text_input(app: &AppState) -> bool {
     )
 }
 
+fn reset_selected_world_rotation(app: &mut AppState) -> bool {
+    let indices = selected_editable_indices(app);
+    if indices.is_empty() {
+        return false;
+    }
+    let before = placement_transform_history_snapshot(app, indices.iter().copied());
+    let mut changed = 0usize;
+    for &idx in &indices {
+        if let Some(placement) = app.placements.get_mut(idx)
+            && (placement.rot.x.abs() > 1e-5
+                || placement.rot.y.abs() > 1e-5
+                || placement.rot.z.abs() > 1e-5)
+        {
+            placement.rot = V3::default();
+            changed += 1;
+        }
+    }
+    if changed == 0 {
+        app.status_message = "Selected placement rotation is already 0, 0, 0".to_string();
+        return true;
+    }
+    rebuild_render_cells_for_placement_transforms(app, &before);
+    commit_placement_transform_history(app, "Reset Rotation", before);
+    app.status_message = format!("Reset rotation on {changed} element(s)");
+    true
+}
+
+fn drop_selected_world_to_ground(app: &mut AppState) -> bool {
+    let indices = selected_editable_indices(app);
+    if indices.is_empty() {
+        return false;
+    }
+    let selected_set: HashSet<usize> = indices.iter().copied().collect();
+    let targets: Vec<(usize, f32, f32, f32)> = indices
+        .iter()
+        .filter_map(|&idx| {
+            let placement = app.placements.get(idx)?;
+            let (cx, cy, min_z) = if let Some(mesh) = element_mesh(app, placement) {
+                let pts = placement_world_bounds_points(placement, mesh.bounds);
+                let min_z = pts.iter().map(|p| p.z).fold(f32::INFINITY, f32::min);
+                (pts[8].x, pts[8].y, min_z)
+            } else {
+                (placement.pos.x, placement.pos.y, placement.pos.z)
+            };
+            Some((idx, cx, cy, min_z))
+        })
+        .collect();
+
+    let mut deltas: Vec<(usize, f32)> = Vec::new();
+    let dir = vec3(0.0, 0.0, -1.0);
+    for (idx, cx, cy, min_z) in targets {
+        let origin = vec3(cx, cy, min_z + 0.5);
+        let mut best_hit_z: Option<f32> = None;
+        for (other_idx, state) in app.element_states.iter().enumerate() {
+            if state.deleted || state.hidden || selected_set.contains(&other_idx) {
+                continue;
+            }
+            let Some(other) = app.placements.get(other_idx) else {
+                continue;
+            };
+            let Some(mesh) = element_mesh(app, other) else {
+                continue;
+            };
+            let model = placement_matrix(other);
+            let inv = model.inverse().to_cols_array();
+            let local_origin = transform_point_gl(&inv, from_mq(origin));
+            let local_far = transform_point_gl(&inv, from_mq(origin + dir));
+            let local_dir = local_far - local_origin;
+            if local_dir.length_squared() < 0.0001 {
+                continue;
+            }
+            let local_dir = local_dir.normalize();
+            if ray_aabb(local_origin, local_dir, mesh.bounds.min, mesh.bounds.max).is_none() {
+                continue;
+            }
+            if let Some(t) = ray_mesh_triangles(local_origin, local_dir, mesh) {
+                let local_hit = local_origin + local_dir * t;
+                let world_hit = transform_point_gl(&model.to_cols_array(), from_mq(local_hit));
+                if world_hit.z <= min_z + 0.5
+                    && best_hit_z.is_none_or(|best| world_hit.z > best)
+                {
+                    best_hit_z = Some(world_hit.z);
+                }
+            }
+        }
+        if let Some(hit_z) = best_hit_z {
+            let dz = hit_z - min_z;
+            if dz.abs() > 1e-4 {
+                deltas.push((idx, dz));
+            }
+        }
+    }
+
+    if deltas.is_empty() {
+        app.status_message = "No surface found below selection to drop onto".to_string();
+        return true;
+    }
+    let before = placement_transform_history_snapshot(app, deltas.iter().map(|(idx, _)| *idx));
+    for &(idx, dz) in &deltas {
+        if let Some(placement) = app.placements.get_mut(idx) {
+            placement.pos.z += dz;
+        }
+    }
+    rebuild_render_cells_for_placement_transforms(app, &before);
+    commit_placement_transform_history(app, "Drop Selected to Ground", before);
+    app.status_message = format!("Dropped {} element(s) to ground", deltas.len());
+    true
+}
+
+fn delete_active_editing_selection(app: &mut AppState) {
+    match app.editing.asset.as_ref() {
+        Some(EditingAsset::Dff(dff)) if dff.select_mode == EditingSelectMode::Vertex => {
+            let before = editing_history_snapshot(app);
+            editing_delete_selected_dff_vertex(app);
+            commit_editing_history(app, "Delete DFF Vertex", before);
+        }
+        Some(EditingAsset::Dff(dff)) if dff.select_mode == EditingSelectMode::Edge => {
+            let before = editing_history_snapshot(app);
+            editing_delete_selected_dff_edge(app);
+            commit_editing_history(app, "Delete DFF Edge", before);
+        }
+        Some(EditingAsset::Dff(_)) => {
+            let before = editing_history_snapshot(app);
+            editing_delete_selected_dff_face(app);
+            commit_editing_history(app, "Delete DFF Face", before);
+        }
+        Some(EditingAsset::Col(col)) if col.selected_primitive.is_some() => {
+            let before = editing_history_snapshot(app);
+            if editing_delete_selected_col_primitive(app) {
+                commit_editing_history(app, "Delete COL Primitive", before);
+            }
+        }
+        Some(EditingAsset::Col(col)) if col.select_mode == EditingSelectMode::Edge => {
+            let before = editing_history_snapshot(app);
+            editing_delete_selected_col_edge(app);
+            commit_editing_history(app, "Delete COL Edge", before);
+        }
+        Some(EditingAsset::Col(col)) if col.select_mode == EditingSelectMode::Vertex => {
+            let before = editing_history_snapshot(app);
+            editing_delete_selected_col_vertex(app);
+            commit_editing_history(app, "Delete COL Vertex", before);
+        }
+        Some(EditingAsset::Col(_)) => {
+            let before = editing_history_snapshot(app);
+            editing_delete_selected_col_face(app);
+            commit_editing_history(app, "Delete COL Face", before);
+        }
+        _ => {}
+    }
+}
+
 fn handle_editing_mesh_selection_shortcuts(
     app: &mut AppState,
     ctrl_down: bool,
@@ -522,17 +673,44 @@ fn handle_editing_mesh_selection_shortcuts(
     {
         return false;
     }
-    if alt_down && !ctrl_down && !shift_down && is_key_pressed(KeyCode::D) {
-        if app.editing.linked_selection_job.is_some() {
-            app.status_message =
-                "Wait for linked-island selection to finish before duplicating".to_string();
+    let uv_editor_open = matches!(
+        app.editing.asset.as_ref(),
+        Some(EditingAsset::Dff(dff)) if dff.uv_editor.open
+    );
+    if !uv_editor_open {
+        // Core Blender-style Edit Mode shortcuts (inactive while holding RMB freecam).
+        if !app.camera.looking
+            && !alt_down
+            && !shift_down
+            && is_key_pressed(KeyCode::E)
+        {
+            let before = editing_history_snapshot(app);
+            if editing_extrude_selected(app) {
+                app.transform_mode = TransformMode::Move;
+                commit_editing_history(app, "Extrude", before);
+            }
             return true;
         }
-        let before = editing_history_snapshot(app);
-        if editing_duplicate_selected_mesh(app) {
-            commit_editing_history(app, "Duplicate Mesh Selection", before);
+        if ((alt_down && !ctrl_down && !shift_down) || (shift_down && !ctrl_down && !alt_down))
+            && is_key_pressed(KeyCode::D)
+        {
+            if app.editing.linked_selection_job.is_some() {
+                app.status_message =
+                    "Wait for linked-island selection to finish before duplicating".to_string();
+                return true;
+            }
+            let before = editing_history_snapshot(app);
+            if editing_duplicate_selected_mesh(app) {
+                app.transform_mode = TransformMode::Move;
+                commit_editing_history(app, "Duplicate Mesh Selection", before);
+            }
+            return true;
         }
-        return true;
+        if !ctrl_down && !shift_down && !alt_down && is_key_pressed(KeyCode::G) {
+            app.transform_mode = TransformMode::Move;
+            app.status_message = "Transform mode: Move (G)".to_string();
+            return true;
+        }
     }
     let mode = if !ctrl_down && !shift_down && !alt_down && is_key_pressed(KeyCode::Key1) {
         Some(EditingSelectMode::Vertex)
@@ -543,7 +721,9 @@ fn handle_editing_mesh_selection_shortcuts(
     } else {
         None
     };
-    let command = if ctrl_down && shift_down && !alt_down && is_key_pressed(KeyCode::A) {
+    let command = if (ctrl_down && shift_down && !alt_down && is_key_pressed(KeyCode::A))
+        || (alt_down && !ctrl_down && !shift_down && is_key_pressed(KeyCode::A))
+    {
         Some(EditingSelectionCommand::DeselectAll)
     } else if ctrl_down && !shift_down && !alt_down && is_key_pressed(KeyCode::A) {
         Some(EditingSelectionCommand::SelectAll)
@@ -620,12 +800,19 @@ fn dff_layout_field_rect(app: &AppState, pick: impl Fn(&DffPanelLayout) -> Optio
     let offscreen = Rect::new(-10000.0, -10000.0, 0.0, 0.0);
     let emitter = selected_material_emitter(app);
     match app.editing.asset.as_ref() {
-        Some(EditingAsset::Dff(dff)) => pick(&dff_panel_layout(
-            dff,
-            emitter,
-            dff_face_emitter_entry_count(app, &dff.name),
-        ))
-        .unwrap_or(offscreen),
+        Some(EditingAsset::Dff(dff)) => {
+            let layout = dff_panel_layout(
+                dff,
+                emitter,
+                dff_face_emitter_entry_count(app, &dff.name),
+            );
+            pick(&layout)
+                .filter(|rect| {
+                    rect.y + rect.h > layout.content.y
+                        && rect.y < layout.content.y + layout.content.h
+                })
+                .unwrap_or(offscreen)
+        }
         _ => offscreen,
     }
 }
@@ -1211,7 +1398,10 @@ pub(crate) fn inspector_fields(app: &AppState) -> Vec<InspectorField> {
 
 pub(crate) fn clicked_inspector_field(app: &AppState, mouse: Vec2) -> Option<InspectorField> {
     if app.active_tab == AppTab::Preview
-        && app.properties_tab == PropertiesTab::Element
+        && matches!(
+            app.properties_tab,
+            PropertiesTab::Element | PropertiesTab::Settings
+        )
         && !properties_content_rect().contains(mouse)
     {
         return None;
@@ -1899,7 +2089,10 @@ fn handle_native_model_dropdown_input(app: &mut AppState, mouse: Vec2) -> bool {
 
     let field = inspector_field_rect(app, InspectorField::DefinitionNativeModel);
     if !app.native_model_dropdown_open {
-        if is_mouse_button_pressed(MouseButton::Left) && field.contains(mouse) {
+        if is_mouse_button_pressed(MouseButton::Left)
+            && properties_content_rect().contains(mouse)
+            && field.contains(mouse)
+        {
             if app.inspector_edit.is_some() {
                 apply_inspector_edit(app);
             }
@@ -2000,7 +2193,10 @@ fn handle_txd_dropdown_input(app: &mut AppState, mouse: Vec2) -> bool {
 
     let field = inspector_field_rect(app, InspectorField::DefinitionTxd);
     if !app.txd_dropdown_open {
-        if is_mouse_button_pressed(MouseButton::Left) && field.contains(mouse) {
+        if is_mouse_button_pressed(MouseButton::Left)
+            && properties_content_rect().contains(mouse)
+            && field.contains(mouse)
+        {
             if app.inspector_edit.is_some() {
                 apply_inspector_edit(app);
             }
@@ -2435,7 +2631,7 @@ fn handle_physics_root_dropdown_click(app: &mut AppState, mouse: Vec2) -> bool {
             }
         }
     }
-    if physics_root_rect(app).contains(mouse) {
+    if properties_content_rect().contains(mouse) && physics_root_rect(app).contains(mouse) {
         if app.inspector_edit.is_some() {
             apply_inspector_edit(app);
         }
@@ -3821,6 +4017,7 @@ pub(crate) fn apply_inspector_edit(app: &mut AppState) {
                     _ => {}
                 }
                 app.status_message = format!("Edited water cull zone {}", selected + 1);
+                commit_scoped_history(app, "Edit water cull zone", edit.before);
             }
             return;
         }
@@ -4611,36 +4808,38 @@ pub(crate) fn update_outliner_search_input(app: &mut AppState, mouse: Vec2) -> b
             next_char_boundary(&app.outliner_search, app.outliner_search_cursor);
         app.outliner_search_anchor = None;
     }
-    if is_key_pressed(KeyCode::Backspace)
-        && !delete_text_selection(
+    if is_key_pressed(KeyCode::Backspace) {
+        if delete_text_selection(
             &mut app.outliner_search,
             &mut app.outliner_search_cursor,
             &mut app.outliner_search_anchor,
-        )
-        && app.outliner_search_cursor > 0
-    {
-        let prev = if ctrl_down {
-            prev_word_boundary(&app.outliner_search, app.outliner_search_cursor)
-        } else {
-            prev_char_boundary(&app.outliner_search, app.outliner_search_cursor)
-        };
-        app.outliner_search
-            .replace_range(prev..app.outliner_search_cursor, "");
-        app.outliner_search_cursor = prev;
-        changed = true;
+        ) {
+            changed = true;
+        } else if app.outliner_search_cursor > 0 {
+            let prev = if ctrl_down {
+                prev_word_boundary(&app.outliner_search, app.outliner_search_cursor)
+            } else {
+                prev_char_boundary(&app.outliner_search, app.outliner_search_cursor)
+            };
+            app.outliner_search
+                .replace_range(prev..app.outliner_search_cursor, "");
+            app.outliner_search_cursor = prev;
+            changed = true;
+        }
     }
-    if is_key_pressed(KeyCode::Delete)
-        && !delete_text_selection(
+    if is_key_pressed(KeyCode::Delete) {
+        if delete_text_selection(
             &mut app.outliner_search,
             &mut app.outliner_search_cursor,
             &mut app.outliner_search_anchor,
-        )
-        && app.outliner_search_cursor < app.outliner_search.len()
-    {
-        let next = next_char_boundary(&app.outliner_search, app.outliner_search_cursor);
-        app.outliner_search
-            .replace_range(app.outliner_search_cursor..next, "");
-        changed = true;
+        ) {
+            changed = true;
+        } else if app.outliner_search_cursor < app.outliner_search.len() {
+            let next = next_char_boundary(&app.outliner_search, app.outliner_search_cursor);
+            app.outliner_search
+                .replace_range(app.outliner_search_cursor..next, "");
+            changed = true;
+        }
     }
     while let Some(ch) = get_char_pressed() {
         if handle_text_control_char(
@@ -6245,6 +6444,13 @@ pub(crate) fn update_save_log_input(app: &mut AppState, mouse: Vec2) -> bool {
         return true;
     }
 
+    false
+}
+
+pub(crate) fn update_save_log_trigger(app: &mut AppState, mouse: Vec2) -> bool {
+    if app.save_log_open {
+        return false;
+    }
     if is_mouse_button_pressed(MouseButton::Left) && status_log_rect().contains(mouse) {
         app.save_log_open = true;
         app.save_log_follow_tail = true;
@@ -6667,7 +6873,7 @@ pub(crate) fn update_element_id_rename_dialog_input(app: &mut AppState, mouse: V
         return true;
     }
     if is_key_pressed(KeyCode::Enter) {
-        choice = Some(ElementIdRenameMode::KeepOldAssets);
+        choice = Some(ElementIdRenameMode::RenameAssets);
     }
     if let Some(mode) = choice {
         apply_element_id_rename(app, mode);
@@ -7542,6 +7748,10 @@ pub(crate) fn update_dff_txd_pair_dialog_input(app: &mut AppState, mouse: Vec2) 
         app.status_message = "Continuing without a paired TXD".to_string();
         return true;
     }
+    if is_key_pressed(KeyCode::Enter) {
+        start_editing_dff_txd_pair_browse(app);
+        return true;
+    }
     if !is_mouse_button_pressed(MouseButton::Left) {
         return true;
     }
@@ -7832,22 +8042,6 @@ pub(crate) fn update_dff_texture_view_dialog_input(app: &mut AppState, mouse: Ve
 }
 
 pub(crate) fn handle_inspector_click(app: &mut AppState, mouse: Vec2) -> bool {
-    if app.active_tab == AppTab::Preview
-        && app.properties_tab == PropertiesTab::Element
-        && selection_has_default_world(app)
-        && inspector_panel_content_rect().contains(mouse)
-    {
-        if is_mouse_button_pressed(MouseButton::Left) {
-            if world_copy_id_rect(app).contains(mouse) {
-                if let Some(p) = app.placements.get(app.selected) {
-                    copy_to_clipboard(app, "ID", p.id.clone());
-                }
-            } else if world_conversion_rect(app).contains(mouse) {
-                turn_world_into_placement(app);
-            }
-        }
-        return true;
-    }
     if app.active_tab == AppTab::Preview {
         for (slot, tab) in properties_tabs().into_iter().enumerate() {
             if properties_tab_rect(slot).contains(mouse) {
@@ -7858,6 +8052,21 @@ pub(crate) fn handle_inspector_click(app: &mut AppState, mouse: Vec2) -> bool {
                 }
                 return true;
             }
+        }
+        if !properties_content_rect().contains(mouse) {
+            return false;
+        }
+        if app.properties_tab == PropertiesTab::Element && selection_has_default_world(app) {
+            if is_mouse_button_pressed(MouseButton::Left) {
+                if world_copy_id_rect(app).contains(mouse) {
+                    if let Some(p) = app.placements.get(app.selected) {
+                        copy_to_clipboard(app, "ID", p.id.clone());
+                    }
+                } else if world_conversion_rect(app).contains(mouse) {
+                    turn_world_into_placement(app);
+                }
+            }
+            return true;
         }
         if app.properties_tab == PropertiesTab::Settings {
             let layout = settings_panel_layout(app);
@@ -9244,6 +9453,12 @@ pub(crate) fn update_editor_input(app: &mut AppState, viewport: Rect) {
     if handle_open_editing_material_picker_input(app, mouse) {
         return;
     }
+    if update_save_log_trigger(app, mouse) {
+        return;
+    }
+    if update_map_files_open_trigger(app, mouse) {
+        return;
+    }
     if update_panel_resize_input(app, mouse) {
         return;
     }
@@ -9273,6 +9488,9 @@ pub(crate) fn update_editor_input(app: &mut AppState, viewport: Rect) {
     }
     if app.active_tab != AppTab::Editing
         && app.active_tab != AppTab::Vehicles
+        && app.active_tab != AppTab::Race
+        && app.active_tab != AppTab::LodAudit
+        && app.active_tab != AppTab::TextureReview
         && update_asset_browser(app, mouse)
     {
         return;
@@ -9283,18 +9501,15 @@ pub(crate) fn update_editor_input(app: &mut AppState, viewport: Rect) {
     if app.active_tab == AppTab::Race && update_race_name_input(app) {
         return;
     }
-    if app.active_tab != AppTab::Editing
+    let outliner_visible = app.active_tab != AppTab::Editing
         && app.active_tab != AppTab::Race
-        && left_sidebar_visible()
-        && update_outliner_type_filter_input(app, mouse)
-    {
+        && app.active_tab != AppTab::Vehicles
+        && app.active_tab != AppTab::TextureReview
+        && left_sidebar_visible();
+    if outliner_visible && update_outliner_type_filter_input(app, mouse) {
         return;
     }
-    if app.active_tab != AppTab::Editing
-        && app.active_tab != AppTab::Race
-        && left_sidebar_visible()
-        && update_outliner_search_input(app, mouse)
-    {
+    if outliner_visible && update_outliner_search_input(app, mouse) {
         return;
     }
     if app.active_tab == AppTab::Lights
@@ -9333,6 +9548,15 @@ pub(crate) fn update_editor_input(app: &mut AppState, viewport: Rect) {
     if app.active_tab == AppTab::Editing && update_dff_uv_anim_picker_text_input(app) {
         return;
     }
+    if app.active_tab == AppTab::Editing && editing_archive_visible() && update_editing_search_input(app, mouse) {
+        return;
+    }
+    if app.active_tab == AppTab::Editing && update_editing_txd_search_input(app, mouse) {
+        return;
+    }
+    if handle_validation_collision_material_dropdown_input(app, mouse, safe_mouse_wheel().1) {
+        return;
+    }
     if app.active_tab == AppTab::Editing {
         capture_dff_uv_numeric_transform_input(app);
     }
@@ -9364,9 +9588,12 @@ pub(crate) fn update_editor_input(app: &mut AppState, viewport: Rect) {
             };
             match drag.target {
                 GizmoTarget::Element => {
-                    if let ScopedHistorySnapshot::PlacementTransforms(before) = &drag.before {
-                        rebuild_render_cells_for_placement_transforms(app, before);
-                    } else if !matches!(&drag.before, ScopedHistorySnapshot::LocalWorld(_)) {
+                    reattach_dragged_elements_to_world_cells(app, &drag.element_start_positions);
+                    if !matches!(
+                        &drag.before,
+                        ScopedHistorySnapshot::PlacementTransforms(_)
+                            | ScopedHistorySnapshot::LocalWorld(_)
+                    ) {
                         rebuild_render_cells(app);
                     }
                     commit_scoped_history(app, drag.label, drag.before);
@@ -9439,9 +9666,6 @@ pub(crate) fn update_editor_input(app: &mut AppState, viewport: Rect) {
         return;
     }
     if app.active_tab == AppTab::Editing && update_editing_txd_preview_input(app, mouse, wheel) {
-        return;
-    }
-    if handle_validation_collision_material_dropdown_input(app, mouse, wheel) {
         return;
     }
     if handle_validation_scroll(app, mouse, wheel) {
@@ -9733,24 +9957,20 @@ pub(crate) fn update_editor_input(app: &mut AppState, viewport: Rect) {
         set_camera_speed(app, speed);
         return;
     }
-    if app.active_tab != AppTab::Editing
+    if outliner_visible
         && wheel.abs() > 0.0
-        && left_sidebar_visible()
         && mouse.x < left_panel_width()
         && mouse.y > TOP_H
     {
         app.scroll = (app.scroll - wheel * 7.0).max(0.0);
         app.scroll_interaction_until = get_time() + 0.18;
     }
-    if app.active_tab != AppTab::Editing
-        && left_sidebar_visible()
-        && update_outliner_scroll_from_mouse(app, mouse)
-    {
+    if outliner_visible && update_outliner_scroll_from_mouse(app, mouse) {
         app.hovered = None;
         app.hovered_gizmo = None;
         return;
     }
-    if app.active_tab != AppTab::Editing {
+    if outliner_visible {
         let rows = outliner_rows();
         let max_scroll = app.outliner_filter.len().saturating_sub(rows) as f32;
         app.scroll = app.scroll.min(max_scroll);
@@ -10066,7 +10286,61 @@ pub(crate) fn update_editor_input(app: &mut AppState, viewport: Rect) {
     }
     if is_key_pressed(KeyCode::L) && !ctrl_down {
         app.options.lod_mode = app.options.lod_mode.next();
+        app.status_message = format!("LOD mode: {}", app.options.lod_mode.label());
         eprintln!("LOD mode: {}", app.options.lod_mode.label());
+    }
+    let uv_editor_open_world = matches!(
+        app.editing.asset.as_ref(),
+        Some(EditingAsset::Dff(dff)) if app.active_tab == AppTab::Editing && dff.uv_editor.open
+    );
+    if !uv_editor_open_world
+        && shift_down
+        && !ctrl_down
+        && !alt_down
+        && is_key_pressed(KeyCode::Tab)
+    {
+        app.snap_enabled = !app.snap_enabled;
+        app.status_message = if app.snap_enabled {
+            format!(
+                "Snap on: move {:.3}, rotate {:.3}",
+                app.snap_move, app.snap_rotate
+            )
+        } else {
+            "Snap off".to_string()
+        };
+        return;
+    }
+    if app.active_tab != AppTab::Editing {
+        if !ctrl_down && !shift_down && !alt_down && is_key_pressed(KeyCode::G) {
+            app.transform_mode = TransformMode::Move;
+            app.status_message = "Transform mode: Move (G)".to_string();
+            return;
+        }
+        if !ctrl_down && !shift_down && !alt_down && is_key_pressed(KeyCode::F) {
+            focus_camera_on_selection(app);
+            return;
+        }
+        if !ctrl_down && !shift_down && !alt_down && is_key_pressed(KeyCode::End) {
+            if drop_selected_world_to_ground(app) {
+                return;
+            }
+        }
+        if alt_down && !ctrl_down && !shift_down && is_key_pressed(KeyCode::R) {
+            if reset_selected_world_rotation(app) {
+                return;
+            }
+        }
+        if (alt_down && !ctrl_down && !shift_down && is_key_pressed(KeyCode::A))
+            || (!ctrl_down && !shift_down && !alt_down && is_key_pressed(KeyCode::Escape))
+        {
+            if app.active_tab == AppTab::Water {
+                deselect_water(app);
+            } else {
+                deselect_element(app);
+            }
+            app.transform_mode = TransformMode::Select;
+            return;
+        }
     }
     if app.active_tab == AppTab::Lights
         && ctrl_down
@@ -10520,6 +10794,7 @@ pub(crate) fn update_editor_input(app: &mut AppState, viewport: Rect) {
                     .into_iter()
                     .filter_map(|idx| app.placements.get(idx).map(|p| (idx, p.rot)))
                     .collect::<Vec<_>>();
+                detach_dragged_elements_from_world_cells(app, &element_start_positions);
                 app.gizmo_drag = Some(GizmoDrag {
                     target: GizmoTarget::Element,
                     axis,
@@ -10554,8 +10829,10 @@ pub(crate) fn update_editor_input(app: &mut AppState, viewport: Rect) {
         return;
     }
 
-    if !suppress_hover_pick && app.active_tab != AppTab::Race && left_sidebar_visible() {
-        if let Some(row) = outliner_row_at(mouse) {
+    if !suppress_hover_pick && app.active_tab != AppTab::Race {
+        if outliner_visible
+            && let Some(row) = outliner_row_at(mouse)
+        {
             if let Some(entry) = app.outliner_filter.get(app.scroll as usize + row).cloned() {
                 match entry {
                     OutlinerEntry::Group(group) => {
@@ -10665,58 +10942,48 @@ pub(crate) fn update_editor_input(app: &mut AppState, viewport: Rect) {
         } else if app.active_tab == AppTab::Cull {
             delete_cull_zone(app);
         } else if app.active_tab == AppTab::Editing {
-            match app.editing.asset.as_ref() {
-                Some(EditingAsset::Dff(dff)) if dff.select_mode == EditingSelectMode::Vertex => {
-                    let before = editing_history_snapshot(app);
-                    editing_delete_selected_dff_vertex(app);
-                    commit_editing_history(app, "Delete DFF Vertex", before);
-                }
-                Some(EditingAsset::Dff(dff)) if dff.select_mode == EditingSelectMode::Edge => {
-                    let before = editing_history_snapshot(app);
-                    editing_delete_selected_dff_edge(app);
-                    commit_editing_history(app, "Delete DFF Edge", before);
-                }
-                Some(EditingAsset::Dff(_)) => {
-                    let before = editing_history_snapshot(app);
-                    editing_delete_selected_dff_face(app);
-                    commit_editing_history(app, "Delete DFF Face", before);
-                }
-                Some(EditingAsset::Col(col)) if col.selected_primitive.is_some() => {
-                    let before = editing_history_snapshot(app);
-                    if editing_delete_selected_col_primitive(app) {
-                        commit_editing_history(app, "Delete COL Primitive", before);
-                    }
-                }
-                Some(EditingAsset::Col(col)) if col.select_mode == EditingSelectMode::Edge => {
-                    let before = editing_history_snapshot(app);
-                    editing_delete_selected_col_edge(app);
-                    commit_editing_history(app, "Delete COL Edge", before);
-                }
-                Some(EditingAsset::Col(col)) if col.select_mode == EditingSelectMode::Vertex => {
-                    let before = editing_history_snapshot(app);
-                    editing_delete_selected_col_vertex(app);
-                    commit_editing_history(app, "Delete COL Vertex", before);
-                }
-                Some(EditingAsset::Col(_)) => {
-                    let before = editing_history_snapshot(app);
-                    editing_delete_selected_col_face(app);
-                    commit_editing_history(app, "Delete COL Face", before);
-                }
-                _ => {}
-            }
+            delete_active_editing_selection(app);
         } else {
             delete_selected(app);
         }
     }
     if is_key_pressed(KeyCode::R)
+        && !ctrl_down
+        && !alt_down
         && app
             .element_states
             .get(app.selected)
             .is_some_and(|state| state.deleted)
     {
         restore_selected(app);
-    } else if is_key_pressed(KeyCode::R) {
+    } else if is_key_pressed(KeyCode::R) && !ctrl_down && !alt_down {
         app.transform_mode = TransformMode::Rotate;
+        app.status_message = "Transform mode: Rotate (R)".to_string();
+    }
+    if (ctrl_down && is_key_pressed(KeyCode::D))
+        || (shift_down
+            && !ctrl_down
+            && !alt_down
+            && !app.camera.looking
+            && app.active_tab != AppTab::Editing
+            && is_key_pressed(KeyCode::D))
+    {
+        if app.active_tab == AppTab::Lights {
+            duplicate_selected_light(app);
+        } else if app.active_tab == AppTab::Water {
+            duplicate_water_plane(app);
+        } else if app.active_tab == AppTab::Cull {
+            duplicate_cull_zone(app);
+        } else if app.active_tab == AppTab::Editing
+            && matches!(app.editing.asset, Some(EditingAsset::Col(_)))
+        {
+            let before = editing_history_snapshot(app);
+            if editing_duplicate_selected_col_primitive(app) {
+                commit_editing_history(app, "Duplicate COL Primitive", before);
+            }
+        } else {
+            duplicate_selected(app);
+        }
     }
     if ctrl_down {
         if is_key_pressed(KeyCode::J)
@@ -10726,24 +10993,6 @@ pub(crate) fn update_editor_input(app: &mut AppState, viewport: Rect) {
         {
             join_selected_elements(app);
             return;
-        }
-        if is_key_pressed(KeyCode::D) {
-            if app.active_tab == AppTab::Lights {
-                duplicate_selected_light(app);
-            } else if app.active_tab == AppTab::Water {
-                duplicate_water_plane(app);
-            } else if app.active_tab == AppTab::Cull {
-                duplicate_cull_zone(app);
-            } else if app.active_tab == AppTab::Editing
-                && matches!(app.editing.asset, Some(EditingAsset::Col(_)))
-            {
-                let before = editing_history_snapshot(app);
-                if editing_duplicate_selected_col_primitive(app) {
-                    commit_editing_history(app, "Duplicate COL Primitive", before);
-                }
-            } else {
-                duplicate_selected(app);
-            }
         }
     }
 
@@ -10884,10 +11133,15 @@ pub(crate) fn editor_text_input_active(app: &AppState) -> bool {
     }
     let world_outliner_active = app.active_tab != AppTab::Editing
         && app.active_tab != AppTab::Race
+        && app.active_tab != AppTab::Vehicles
+        && app.active_tab != AppTab::TextureReview
         && left_sidebar_visible()
         && app.outliner_search_active;
     let asset_search_active = app.active_tab != AppTab::Editing
         && app.active_tab != AppTab::Vehicles
+        && app.active_tab != AppTab::Race
+        && app.active_tab != AppTab::LodAudit
+        && app.active_tab != AppTab::TextureReview
         && app.asset_browser.expanded
         && app.asset_browser.search_active;
     let vehicle_text_active = app.active_tab == AppTab::Vehicles
@@ -10900,6 +11154,7 @@ pub(crate) fn editor_text_input_active(app: &AppState) -> bool {
                 Some(EditingAsset::Txd(txd)) => txd.search_active || txd.material_picker_open,
                 Some(EditingAsset::Dff(dff)) => {
                     dff.collision_material_picker_open
+                        || dff.texture_picker_open
                         || dff.uv_anim_picker_open
                         || dff.dff_2dfx_type_picker_open
                         || dff.dff_2dfx_corona_preset_picker_open
@@ -10917,6 +11172,7 @@ pub(crate) fn editor_text_input_active(app: &AppState) -> bool {
         || editing_text_active
         || app.native_model_dropdown_open
         || app.txd_dropdown_open
+        || app.validation_collision_material_dropdown_open
         || app.load_dialog.is_some()
         || app.preferences_dialog.is_some()
         || app.save_as_dialog.is_some()
@@ -10928,7 +11184,7 @@ pub(crate) fn editor_text_input_active(app: &AppState) -> bool {
 }
 
 pub(crate) fn update_camera(app: &mut AppState, viewport: Rect) {
-    if panel_resize_owns_pointer() {
+    if app.active_tab == AppTab::Validation || panel_resize_owns_pointer() {
         return;
     }
     let viewport = if app.active_tab == AppTab::Vehicles {
@@ -11031,6 +11287,13 @@ pub(crate) fn update_camera(app: &mut AppState, viewport: Rect) {
             }
             _ => true,
         });
+    let editing_mesh_active = app.active_tab == AppTab::Editing
+        && matches!(
+            app.editing.asset.as_ref(),
+            Some(EditingAsset::Dff(_) | EditingAsset::Col(_))
+        );
+    let duplicate_shortcut_pressed =
+        !app.camera.looking && shift_down && is_key_pressed(KeyCode::D);
     if camera_translation_focused {
         if is_key_down(KeyCode::W) {
             movement += forward * step;
@@ -11038,7 +11301,7 @@ pub(crate) fn update_camera(app: &mut AppState, viewport: Rect) {
         if is_key_down(KeyCode::S) {
             movement -= forward * step;
         }
-        if is_key_down(KeyCode::D) {
+        if is_key_down(KeyCode::D) && !duplicate_shortcut_pressed {
             movement += right * step;
         }
         if is_key_down(KeyCode::A) {
@@ -11049,9 +11312,11 @@ pub(crate) fn update_camera(app: &mut AppState, viewport: Rect) {
         }
     }
     let ctrl_down = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl);
-    let editing_extrude_pressed =
-        app.active_tab == AppTab::Editing && ctrl_down && is_key_pressed(KeyCode::E);
-    if camera_translation_focused && is_key_down(KeyCode::E) && !editing_extrude_pressed {
+    // In the model editor, plain `E` extrudes when not holding RMB freecam;
+    // hold RMB + E to fly upward while editing a mesh.
+    let editing_extrude_owns_e =
+        editing_mesh_active && (!app.camera.looking || (ctrl_down && is_key_pressed(KeyCode::E)));
+    if camera_translation_focused && is_key_down(KeyCode::E) && !editing_extrude_owns_e {
         movement.z += step;
     }
     if movement.length_squared() > 0.0 {

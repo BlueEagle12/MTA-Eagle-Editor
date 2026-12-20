@@ -237,19 +237,22 @@ pub(crate) fn reset_gl_for_ui() {
             gl::DisableVertexAttribArray(index);
         }
         gl::Color4f(1.0, 1.0, 1.0, 1.0);
+        unbind_world_shader();
+        unbind_world_vao();
         gl::Viewport(ui_viewport.0, ui_viewport.1, ui_viewport.2, ui_viewport.3);
         gl::MatrixMode(gl::MODELVIEW);
         gl::LoadIdentity();
         gl::MatrixMode(gl::PROJECTION);
         gl::LoadIdentity();
     }
-    let mut gl = unsafe { get_internal_gl() };
-    gl.flush();
-    gl.quad_gl.texture(None);
-    gl.quad_gl.draw_mode(DrawMode::Triangles);
-    gl.quad_gl.viewport(Some(ui_viewport));
-    gl.quad_gl.scissor(None);
-    drop(gl);
+    {
+        let mut gl = unsafe { get_internal_gl() };
+        gl.flush();
+        gl.quad_gl.texture(None);
+        gl.quad_gl.draw_mode(DrawMode::Triangles);
+        gl.quad_gl.viewport(Some(ui_viewport));
+        gl.quad_gl.scissor(None);
+    }
     set_default_camera();
 }
 
@@ -270,28 +273,26 @@ pub(crate) fn draw_outline_wire(mesh: &RenderMesh, color: [f32; 4], width: f32, 
         gl::DepthFunc(gl::LEQUAL);
         gl::DepthMask(gl::FALSE);
         gl::LineWidth(width);
-        gl::Color4f(color[0], color[1], color[2], color[3]);
-        gl::Begin(gl::LINES);
-        for part in &mesh.parts {
-            for tri in part.cpu_vertices.chunks_exact(3) {
-                let mut points = [Vec3::ZERO; 3];
-                for (slot, vertex) in points.iter_mut().zip(tri.iter()) {
-                    let pos = to_mq(vertex.pos);
-                    let normal = to_mq(vertex.normal);
-                    let normal = if normal.length_squared() > 0.0001 {
-                        normal.normalize()
-                    } else {
-                        Vec3::Z
-                    };
-                    *slot = pos + normal * offset;
-                }
-                for (a, b) in [(0usize, 1usize), (1, 2), (2, 0)] {
-                    gl::Vertex3f(points[a].x, points[a].y, points[a].z);
-                    gl::Vertex3f(points[b].x, points[b].y, points[b].z);
+        draw_dynamic_batch(gl::LINES, |batch| {
+            for part in &mesh.parts {
+                for tri in part.cpu_vertices.chunks_exact(3) {
+                    let mut points = [Vec3::ZERO; 3];
+                    for (slot, vertex) in points.iter_mut().zip(tri.iter()) {
+                        let pos = to_mq(vertex.pos);
+                        let normal = to_mq(vertex.normal);
+                        let normal = if normal.length_squared() > 0.0001 {
+                            normal.normalize()
+                        } else {
+                            Vec3::Z
+                        };
+                        *slot = pos + normal * offset;
+                    }
+                    for (a, b) in [(0usize, 1usize), (1, 2), (2, 0)] {
+                        batch.push_line(points[a], points[b], color);
+                    }
                 }
             }
-        }
-        gl::End();
+        });
     }
 }
 
@@ -335,14 +336,11 @@ fn draw_bounds_outline(bounds: Bounds, color: [f32; 4], width: f32, padding: f32
         gl::DepthFunc(gl::LEQUAL);
         gl::DepthMask(gl::FALSE);
         gl::LineWidth(width);
-        gl::Color4f(color[0], color[1], color[2], color[3]);
-        gl::Begin(gl::LINES);
-        for (a, b) in EDGES {
-            for point in [corners[a], corners[b]] {
-                gl::Vertex3f(point.x, point.y, point.z);
+        draw_dynamic_batch(gl::LINES, |batch| {
+            for (a, b) in EDGES {
+                batch.push_line(corners[a], corners[b], color);
             }
-        }
-        gl::End();
+        });
     }
 }
 
@@ -444,6 +442,36 @@ fn draw_lod_batch_preview_outline(app: &AppState, index: usize) {
     }
 }
 
+fn element_outline_entry<'a>(
+    app: &'a AppState,
+    index: usize,
+    selected: bool,
+) -> Option<OutlineEntry<'a>> {
+    if index >= app.placements.len()
+        || app
+            .element_states
+            .get(index)
+            .is_some_and(|state| state.deleted || state.hidden)
+    {
+        return None;
+    }
+    let placement = &app.placements[index];
+    let mesh = element_mesh(app, placement)?;
+    let vertex_lighting_edit = app.active_tab == AppTab::Bake;
+    let color = if selected && vertex_lighting_edit {
+        [1.0, 0.82, 0.18, 0.48]
+    } else if selected {
+        [1.0, 0.82, 0.18, 1.0]
+    } else {
+        [0.42, 0.92, 1.0, 0.78]
+    };
+    Some(OutlineEntry {
+        mesh,
+        model: placement_matrix(placement),
+        color,
+    })
+}
+
 pub(crate) fn draw_editor_outlines(app: &AppState) {
     draw_preview_selected_material(app);
     if let Some(dialog) = app.lod_batch_dialog.as_ref()
@@ -456,13 +484,27 @@ pub(crate) fn draw_editor_outlines(app: &AppState) {
             }
         }
     }
-    if let Some(hovered) = app.hovered {
-        if !app.selected_elements.contains(&hovered) {
-            draw_element_outline(app, hovered, false);
-        }
+    let mut outline_entries = Vec::new();
+    if let Some(hovered) = app.hovered
+        && !app.selected_elements.contains(&hovered)
+        && let Some(entry) = element_outline_entry(app, hovered, false)
+    {
+        outline_entries.push(entry);
     }
     for idx in selected_indices(app) {
-        draw_element_outline(app, idx, true);
+        if let Some(entry) = element_outline_entry(app, idx, true) {
+            outline_entries.push(entry);
+        }
+    }
+    if !draw_screen_space_selection_outlines(&outline_entries) {
+        if let Some(hovered) = app.hovered
+            && !app.selected_elements.contains(&hovered)
+        {
+            draw_element_outline(app, hovered, false);
+        }
+        for idx in selected_indices(app) {
+            draw_element_outline(app, idx, true);
+        }
     }
     draw_center_of_mass_marker(app);
     draw_scene_lights(app);

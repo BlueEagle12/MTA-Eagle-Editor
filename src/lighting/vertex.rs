@@ -8240,7 +8240,7 @@ struct LightLodResult {
 }
 
 enum LightLodWorkerMessage {
-    Item(Result<LightLodResult, String>),
+    Item(Box<Result<LightLodResult, String>>),
     Finished,
 }
 
@@ -8296,7 +8296,10 @@ impl LightLodJob {
                     })
                     .and_then(|result| result)
                     .map_err(|error| format!("{detail_label}: {error}"));
-                if tx.send(LightLodWorkerMessage::Item(result)).is_err() {
+                if tx
+                    .send(LightLodWorkerMessage::Item(Box::new(result)))
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -8340,6 +8343,7 @@ impl LightLodJob {
             };
             match message {
                 LightLodWorkerMessage::Item(result) => {
+                    let result = *result;
                     self.processed += 1;
                     match result {
                         Ok(output) => match apply_light_lod_result(app, output) {

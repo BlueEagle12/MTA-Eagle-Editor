@@ -91,7 +91,7 @@ pub(crate) fn draw_save_as_dialog(app: &AppState) {
     draw_panel_rect(&app.ui_font, rect, Some("Save As"));
     ui_text(
         &app.ui_font,
-        "Create a separate resource copy. Your currently loaded resource is not changed.",
+        "Save a separate resource copy and switch to it. The original resource is not modified.",
         rect.x + 24.0,
         rect.y + 58.0,
         LIGHTGRAY,

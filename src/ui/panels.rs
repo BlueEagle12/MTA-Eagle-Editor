@@ -248,11 +248,12 @@ pub(crate) fn rebuild_outliner_filter(app: &mut AppState) {
 pub(crate) fn draw_history_panel(app: &AppState) {
     let x = screen_width() - right_panel_width() + 12.0;
     let y = TOP_H + 900.0;
-    if y + 120.0 > screen_height() - STATUS_H {
+    let avail = screen_height() - STATUS_H - y - 12.0;
+    if avail < 120.0 {
         return;
     }
     let w = right_panel_width() - 24.0;
-    let h = (screen_height() - STATUS_H - y - 12.0).max(154.0);
+    let h = avail;
     draw_panel_rect(&app.ui_font, Rect::new(x, y, w, h), Some("History"));
     ui_text(&app.ui_font, "Undo Stack", x + 14.0, y + 58.0, ui_dim());
     for (row, entry) in app.undo_stack.iter().rev().take(6).enumerate() {
@@ -715,16 +716,9 @@ pub(crate) fn draw_panel(app: &mut AppState, viewport: Rect) {
                 app.placements.len()
             )
         };
-        let range_right = out_x + (left_panel_width() - 20.0) - 8.0;
+        let range_right = out_x + (left_panel_width() - 20.0) - 16.0;
         let range_disp = ellipsize_width(&range_text, 16, 92.0);
         let range_w = ui_text_width(&range_disp, 16);
-        ui_text(
-            &app.ui_font,
-            &range_disp,
-            range_right - range_w,
-            out_y + 135.0,
-            ui_muted(),
-        );
         let search_rect = outliner_search_rect();
         let search_bg = if app.outliner_search_active {
             Color::new(0.055, 0.090, 0.128, 1.0)
@@ -831,6 +825,13 @@ pub(crate) fn draw_panel(app: &mut AppState, viewport: Rect) {
             ui_dim(),
         );
         ui_text(&app.ui_font, "DFF", dff_col_x, out_y + 135.0, ui_dim());
+        ui_text(
+            &app.ui_font,
+            &range_disp,
+            range_right - range_w,
+            out_y + 135.0,
+            ui_muted(),
+        );
 
         for row in 0..rows {
             let Some(entry) = app.outliner_filter.get(start + row).cloned() else {
@@ -981,9 +982,16 @@ pub(crate) fn draw_panel(app: &mut AppState, viewport: Rect) {
                 } else {
                     146.0 + col_shift
                 };
+                let badge_reserve = if deleted {
+                    44.0
+                } else if hidden {
+                    62.0
+                } else {
+                    0.0
+                };
                 (
                     ellipsize_width(&placement.id, 16, id_width),
-                    ellipsize_width(&placement.dff, 16, 104.0 + col_shift),
+                    ellipsize_width(&placement.dff, 16, (104.0 + col_shift - badge_reserve).max(24.0)),
                 )
             } else {
                 let (id, dff) = outliner_label(app, idx);
@@ -1198,6 +1206,7 @@ pub(crate) fn draw_panel(app: &mut AppState, viewport: Rect) {
             draw_text_tooltip(&app.ui_font, rect, app_tab_tooltip(tab));
         }
     }
+    draw_panel_resize_handles(app);
     if app.navigation_menu_open {
         let bounds = navigation_menu_bounds(app);
         draw_rrect(
@@ -1287,7 +1296,6 @@ pub(crate) fn draw_panel(app: &mut AppState, viewport: Rect) {
             );
         }
     }
-    draw_panel_resize_handles(app);
     draw_context_menu(app);
     if app.last_log.elapsed().as_secs_f32() >= 1.0 {
         let viewport_diagnostics = viewport_render_diagnostics();

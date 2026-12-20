@@ -468,7 +468,9 @@ pub(crate) fn update_light_temperature_slider(app: &mut AppState, mouse: Vec2) -
         return false;
     }
     let rect = inspector_field_rect(app, InspectorField::LightTemperature);
-    if app.light_temperature_drag_before.is_none() && !rect.contains(mouse) {
+    if app.light_temperature_drag_before.is_none()
+        && (!inspector_panel_content_rect().contains(mouse) || !rect.contains(mouse))
+    {
         return false;
     }
     if app.light_temperature_drag_before.is_none() {
@@ -614,8 +616,15 @@ pub(crate) fn handle_lights_click(app: &mut AppState, mouse: Vec2) -> bool {
 pub(crate) fn handle_open_light_dropdown_click(app: &mut AppState, mouse: Vec2) -> bool {
     if app.active_tab != AppTab::Lights
         || (!app.light_kind_dropdown_open && !app.light_profile_dropdown_open)
-        || !is_mouse_button_pressed(MouseButton::Left)
     {
+        return false;
+    }
+    if is_key_pressed(KeyCode::Escape) {
+        app.light_kind_dropdown_open = false;
+        app.light_profile_dropdown_open = false;
+        return true;
+    }
+    if !is_mouse_button_pressed(MouseButton::Left) {
         return false;
     }
     if app.light_kind_dropdown_open {
@@ -670,6 +679,11 @@ pub(crate) fn handle_bake_click(app: &mut AppState, mouse: Vec2) -> bool {
         return false;
     }
     let layout = bake_panel_layout(app);
+    if is_mouse_button_released(MouseButton::Left)
+        && layout.color_bars.iter().any(|rect| rect.contains(mouse))
+    {
+        save_vertex_paint_settings_preference(app.vertex_paint);
+    }
     if is_mouse_button_down(MouseButton::Left) {
         for channel in 0..3 {
             let rect = layout.color_bars[channel];
@@ -681,7 +695,9 @@ pub(crate) fn handle_bake_click(app: &mut AppState, mouse: Vec2) -> bool {
                     2 => app.vertex_paint.color.z = value,
                     _ => {}
                 }
-                save_vertex_paint_settings_preference(app.vertex_paint);
+                if is_mouse_button_pressed(MouseButton::Left) {
+                    save_vertex_paint_settings_preference(app.vertex_paint);
+                }
                 app.status_message = format!(
                     "Vertex paint RGB {:.2}/{:.2}/{:.2}",
                     app.vertex_paint.color.x, app.vertex_paint.color.y, app.vertex_paint.color.z
@@ -696,22 +712,32 @@ pub(crate) fn handle_bake_click(app: &mut AppState, mouse: Vec2) -> bool {
     if layout.bake_button.contains(mouse) {
         if app.bake_job.is_none() {
             request_bake_pass(app);
+        } else {
+            app.status_message = "Wait for the active lighting bake to finish first".to_string();
         }
         return true;
     }
     if layout.clear_button.contains(mouse) {
-        request_clear_bake(app);
+        if app.bake_job.is_none() {
+            request_clear_bake(app);
+        } else {
+            app.status_message = "Wait for the active lighting bake to finish first".to_string();
+        }
         return true;
     }
     if layout.ao_button.contains(mouse) {
         if app.bake_job.is_none() {
             request_ao_pass(app);
+        } else {
+            app.status_message = "Wait for the active lighting bake to finish first".to_string();
         }
         return true;
     }
     if layout.ambient_bump_button.contains(mouse) {
         if app.bake_job.is_none() {
             request_ambient_bump_pass(app);
+        } else {
+            app.status_message = "Wait for the active lighting bake to finish first".to_string();
         }
         return true;
     }

@@ -48,7 +48,7 @@ pub(crate) fn water_row_at(app: &AppState, mouse: Vec2) -> Option<usize> {
     if !rect.contains(mouse) {
         return None;
     }
-    let local_row = ((mouse.y - rect.y - 12.0) / row_h).floor().max(0.0) as usize;
+    let local_row = ((mouse.y - rect.y - 8.0) / row_h).floor().max(0.0) as usize;
     Some(app.water_scroll.floor() as usize + local_row)
 }
 
@@ -94,6 +94,10 @@ pub(crate) fn select_water_with_mode(app: &mut AppState, index: usize, additive:
                     .next_back()
                     .copied()
                     .unwrap_or(NO_SELECTION);
+            }
+            if app.selected_water_planes.is_empty() {
+                app.selected_water = NO_SELECTION;
+                return;
             }
         } else {
             app.selected_water_planes.insert(index);

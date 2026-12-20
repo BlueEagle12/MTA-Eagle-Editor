@@ -227,7 +227,7 @@ fn row_at(app: &AppState, mouse: Vec2) -> Option<usize> {
     if !rect.contains(mouse) {
         return None;
     }
-    let row = ((mouse.y - rect.y - 12.0) / 24.0).floor().max(0.0) as usize;
+    let row = ((mouse.y - rect.y - 8.0) / 24.0).floor().max(0.0) as usize;
     let row = app.cull_scroll.floor() as usize + row;
     (row < app.cull_zones.len()).then_some(row)
 }
@@ -244,7 +244,10 @@ pub(crate) fn scroll_cull_list(app: &mut AppState, wheel: f32) {
 }
 
 pub(crate) fn handle_cull_click(app: &mut AppState, mouse: Vec2) -> bool {
-    if app.active_tab != AppTab::Cull || !is_mouse_button_pressed(MouseButton::Left) {
+    if app.active_tab != AppTab::Cull
+        || !is_mouse_button_pressed(MouseButton::Left)
+        || !inspector_panel_content_rect().contains(mouse)
+    {
         return false;
     }
     if button_rect(app, 0).contains(mouse) {

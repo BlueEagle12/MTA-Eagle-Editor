@@ -1695,6 +1695,7 @@ pub(crate) fn ensure_vehicle_preview(app: &mut AppState) {
         app.vehicle_browser.collapsed_components.clear();
         app.vehicle_browser.selected_component = None;
         app.vehicle_browser.component_rotations.clear();
+        app.vehicle_browser.photo_component_targets.clear();
         app.vehicle_browser.selected_part = None;
         app.vehicle_browser.texture_previews.clear();
         app.vehicle_browser.component_scroll = 0.0;
@@ -5086,6 +5087,148 @@ fn update_vehicle_collision_copy_dialog(app: &mut AppState, mouse: Vec2) -> bool
     true
 }
 
+fn vehicle_photo_open_rotation(component_name: &str, pivot: Vec3, center: Vec3) -> Option<V3> {
+    let name = lower(component_name);
+    let dy = center.y - pivot.y;
+    let dz = center.z - pivot.z;
+    if name.contains("door_lf")
+        || name.contains("door_lr")
+        || name.contains("door_l")
+        || name.contains("left_door")
+        || name.contains("lf_door")
+        || name.contains("lr_door")
+    {
+        let angle = 65.0_f32.to_radians();
+        let z = if dy <= 0.0 { -angle } else { angle };
+        return Some(V3 { x: 0.0, y: 0.0, z });
+    }
+    if name.contains("door_rf")
+        || name.contains("door_rr")
+        || name.contains("door_r")
+        || name.contains("right_door")
+        || name.contains("rf_door")
+        || name.contains("rr_door")
+    {
+        let angle = 65.0_f32.to_radians();
+        let z = if dy <= 0.0 { angle } else { -angle };
+        return Some(V3 { x: 0.0, y: 0.0, z });
+    }
+    if name.contains("bonnet") || name.contains("hood") {
+        let angle = 55.0_f32.to_radians();
+        let x = if dy >= 0.0 { angle } else { -angle };
+        return Some(V3 { x, y: 0.0, z: 0.0 });
+    }
+    if name.contains("boot")
+        || name.contains("trunk")
+        || name.contains("tailgate")
+        || name.contains("hatch")
+        || name.contains("rear_door")
+    {
+        if dz.abs() > dy.abs() && dz > 0.0 {
+            return Some(V3 {
+                x: 85.0_f32.to_radians(),
+                y: 0.0,
+                z: 0.0,
+            });
+        }
+        let angle = 60.0_f32.to_radians();
+        let x = if dy <= 0.0 { -angle } else { angle };
+        return Some(V3 { x, y: 0.0, z: 0.0 });
+    }
+    None
+}
+
+fn vehicle_photo_is_light_component(component_name: &str) -> bool {
+    let name = lower(component_name);
+    name.contains("headlight")
+        || name.contains("taillight")
+        || name.contains("light_")
+        || name.contains("_light")
+        || name.contains("lamp")
+        || name.contains("indicator")
+}
+
+fn toggle_vehicle_photo_component(app: &mut AppState, component: usize) -> bool {
+    let info = app.vehicle_browser.preview_mesh.as_ref().and_then(|mesh| {
+        let name = mesh.components.get(component)?.clone();
+        let pivot = vehicle_component_pivot(mesh, component)?;
+        let center = vehicle_component_center(mesh, component).unwrap_or(pivot);
+        Some((name, pivot, center))
+    });
+    let Some((name, pivot, center)) = info else {
+        return false;
+    };
+    if let Some(open_rot) = vehicle_photo_open_rotation(&name, pivot, center) {
+        let current = app
+            .vehicle_browser
+            .photo_component_targets
+            .get(&component)
+            .or_else(|| app.vehicle_browser.component_rotations.get(&component))
+            .copied()
+            .unwrap_or_default();
+        let is_open = current.x.abs() + current.y.abs() + current.z.abs() > 0.05;
+        let target = if is_open { V3::default() } else { open_rot };
+        app.vehicle_browser
+            .photo_component_targets
+            .insert(component, target);
+        app.status_message = if is_open {
+            format!("Closing {name}")
+        } else {
+            format!("Opening {name}")
+        };
+        return true;
+    }
+    if vehicle_photo_is_light_component(&name) {
+        app.vehicle_browser.lights_on = !app.vehicle_browser.lights_on;
+        app.status_message = if app.vehicle_browser.lights_on {
+            "Vehicle lights on".to_string()
+        } else {
+            "Vehicle lights off".to_string()
+        };
+        return true;
+    }
+    false
+}
+
+fn step_vehicle_photo_animations(app: &mut AppState) {
+    if app.vehicle_browser.photo_component_targets.is_empty() {
+        return;
+    }
+    let dt = get_frame_time().clamp(0.0, 0.05);
+    let factor = 1.0 - (-12.0 * dt).exp();
+    let targets: Vec<(usize, V3)> = app
+        .vehicle_browser
+        .photo_component_targets
+        .iter()
+        .map(|(&comp, &target)| (comp, target))
+        .collect();
+    for (comp, target) in targets {
+        let current = app
+            .vehicle_browser
+            .component_rotations
+            .get(&comp)
+            .copied()
+            .unwrap_or_default();
+        let next = V3 {
+            x: current.x + (target.x - current.x) * factor,
+            y: current.y + (target.y - current.y) * factor,
+            z: current.z + (target.z - current.z) * factor,
+        };
+        let remaining =
+            (target.x - next.x).abs() + (target.y - next.y).abs() + (target.z - next.z).abs();
+        if remaining < 0.002 {
+            if target == V3::default() {
+                app.vehicle_browser.component_rotations.remove(&comp);
+            } else {
+                app.vehicle_browser.component_rotations.insert(comp, target);
+            }
+            app.vehicle_browser.photo_component_targets.remove(&comp);
+        } else {
+            app.vehicle_browser.component_rotations.insert(comp, next);
+        }
+    }
+}
+
 pub(crate) fn update_vehicle_browser(app: &mut AppState, mouse: Vec2) -> bool {
     if app.active_tab != AppTab::Vehicles {
         app.vehicle_browser.manage_dictionaries = false;
@@ -5142,6 +5285,7 @@ pub(crate) fn update_vehicle_browser(app: &mut AppState, mouse: Vec2) -> bool {
             return true;
         }
     }
+    step_vehicle_photo_animations(app);
     let photo_mode = app.vehicle_browser.photo_mode;
     if photo_mode {
         if is_key_pressed(KeyCode::Escape)
@@ -5150,6 +5294,14 @@ pub(crate) fn update_vehicle_browser(app: &mut AppState, mouse: Vec2) -> bool {
                 && vehicle_photo_mode_rect(app).contains(mouse))
         {
             set_vehicle_photo_mode(app, false);
+            return true;
+        }
+        let preview = vehicle_preview_viewport_rect(app);
+        if is_mouse_button_pressed(MouseButton::Left) && preview.contains(mouse) {
+            ensure_vehicle_preview(app);
+            if let Some(component) = pick_vehicle_component(app, mouse) {
+                let _ = toggle_vehicle_photo_component(app, component);
+            }
             return true;
         }
         if !app.vehicle_browser.search_active
@@ -5252,7 +5404,7 @@ pub(crate) fn update_vehicle_browser(app: &mut AppState, mouse: Vec2) -> bool {
             app.vehicle_browser.search_active = false;
         }
         update_vehicle_text_input(app);
-        return photo_mode;
+        return photo_mode || app.vehicle_browser.search_active;
     }
     if vehicle_search_rect().contains(mouse) {
         if is_mouse_button_pressed(MouseButton::Left) {
@@ -5370,7 +5522,10 @@ pub(crate) fn update_vehicle_browser(app: &mut AppState, mouse: Vec2) -> bool {
                     }
                     5 => app.vehicle_browser.hide_damaged = !app.vehicle_browser.hide_damaged,
                     6 => app.vehicle_browser.hide_vlo = !app.vehicle_browser.hide_vlo,
-                    7 => app.vehicle_browser.component_rotations.clear(),
+                    7 => {
+                        app.vehicle_browser.component_rotations.clear();
+                        app.vehicle_browser.photo_component_targets.clear();
+                    }
                     _ => {}
                 }
                 return true;
@@ -5430,11 +5585,15 @@ pub(crate) fn update_vehicle_browser(app: &mut AppState, mouse: Vec2) -> bool {
     let details = vehicle_details_rect();
     if !photo_mode && details.contains(mouse) {
         if is_mouse_button_pressed(MouseButton::Left) {
-            if vehicle_texture_export_rect().contains(mouse) {
+            if app.vehicle_browser.selected_part.is_some()
+                && vehicle_texture_export_rect().contains(mouse)
+            {
                 export_selected_vehicle_texture(app);
                 return true;
             }
-            if vehicle_texture_copy_rect().contains(mouse) {
+            if app.vehicle_browser.selected_part.is_some()
+                && vehicle_texture_copy_rect().contains(mouse)
+            {
                 copy_selected_vehicle_texture_name(app);
                 return true;
             }
@@ -7153,8 +7312,9 @@ pub(crate) fn draw_vehicle_photo_overlay(app: &AppState) {
         return;
     }
     let viewport = vehicle_preview_viewport_rect(app);
-    let full_hint = "RMB free look  •  WASD/QE move  •  P or Esc exit";
-    let compact_hint = "RMB look  •  WASD/QE move  •  P/Esc exit";
+    let full_hint =
+        "LMB open doors/hood/trunk/lights  •  RMB free look  •  WASD/QE move  •  P or Esc exit";
+    let compact_hint = "LMB open parts  •  RMB look  •  WASD/QE move  •  P/Esc exit";
     let available_w = (viewport.w - 36.0).max(1.0);
     let desired_w = ui_text_width(full_hint, 14) + 28.0;
     let plaque_w = desired_w.min(available_w);
@@ -7884,6 +8044,43 @@ mod tests {
             "vehiclegrunge256",
             "door_rf_ok",
         ));
+    }
+
+    #[test]
+    fn photo_mode_open_rotations_swing_doors_hood_and_trunk_outward_or_upward() {
+        // Left front door: front-hinged (pivot.y > center.y) swings outward (-X).
+        let lf = vehicle_photo_open_rotation("door_lf_ok", vec3(-0.9, 0.8, 0.5), vec3(-0.9, 0.0, 0.5))
+            .expect("left door");
+        let lf_moved = Mat4::from_rotation_z(lf.z).transform_vector3(vec3(0.0, -0.8, 0.0));
+        assert!(lf_moved.x < -0.5, "left door should swing toward -X");
+
+        // Right front door: front-hinged swings outward (+X).
+        let rf = vehicle_photo_open_rotation("door_rf_ok", vec3(0.9, 0.8, 0.5), vec3(0.9, 0.0, 0.5))
+            .expect("right door");
+        let rf_moved = Mat4::from_rotation_z(rf.z).transform_vector3(vec3(0.0, -0.8, 0.0));
+        assert!(rf_moved.x > 0.5, "right door should swing toward +X");
+
+        // Bonnet: rear-hinged (pivot.y < center.y) lifts upward (+Z).
+        let bonnet =
+            vehicle_photo_open_rotation("bonnet_ok", vec3(0.0, 0.9, 0.8), vec3(0.0, 1.8, 0.8))
+                .expect("bonnet");
+        let bonnet_moved = Mat4::from_rotation_x(bonnet.x).transform_vector3(vec3(0.0, 0.9, 0.0));
+        assert!(bonnet_moved.z > 0.5, "bonnet should lift toward +Z");
+
+        // Boot: front-hinged (pivot.y > center.y) lifts upward (+Z).
+        let boot =
+            vehicle_photo_open_rotation("boot_ok", vec3(0.0, -1.2, 0.8), vec3(0.0, -2.0, 0.8))
+                .expect("boot");
+        let boot_moved = Mat4::from_rotation_x(boot.x).transform_vector3(vec3(0.0, -0.8, 0.0));
+        assert!(boot_moved.z > 0.5, "boot should lift toward +Z");
+
+        // Vertical pickup tailgate (hinged at bottom) folds backward (-Y).
+        let tailgate =
+            vehicle_photo_open_rotation("boot_ok", vec3(0.0, -2.1, 0.5), vec3(0.0, -2.1, 1.0))
+                .expect("tailgate");
+        let tailgate_moved =
+            Mat4::from_rotation_x(tailgate.x).transform_vector3(vec3(0.0, 0.0, 0.5));
+        assert!(tailgate_moved.y < -0.4, "tailgate should fold toward -Y");
     }
 
     #[test]

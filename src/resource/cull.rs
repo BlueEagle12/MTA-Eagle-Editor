@@ -25,38 +25,54 @@ pub(crate) fn load_cull_zones(path: &Path) -> Vec<CullZone> {
     let Ok(text) = fs::read_to_string(path) else {
         return Vec::new();
     };
-    let tag_re = Regex::new(r#"(?i)<cull\s+([^>]*)/?>"#).unwrap();
-    let attr_re = Regex::new(r#"([A-Za-z_][A-Za-z0-9_]*)=\"([^\"]*)\""#).unwrap();
-    tag_re
-        .captures_iter(&text)
-        .filter_map(|capture| {
-            let attrs = parse_attrs(&capture[1], &attr_re);
-            if !attrs
-                .get("type")
-                .is_none_or(|value| value.eq_ignore_ascii_case("water"))
+    let mut reader = quick_xml::Reader::from_str(&text);
+    let mut zones = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e))
+                if e.name().as_ref().eq_ignore_ascii_case(b"cull") =>
             {
-                return None;
+                let mut attrs = BTreeMap::new();
+                for attr in e.attributes().flatten() {
+                    let key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+                    let Ok(val) = attr.decode_and_unescape_value(reader.decoder()) else {
+                        continue;
+                    };
+                    attrs.insert(key, val.into_owned());
+                }
+                if !attrs
+                    .get("type")
+                    .is_none_or(|value| value.eq_ignore_ascii_case("water"))
+                {
+                    continue;
+                }
+                let center = V3 {
+                    x: attrf(&attrs, "posX"),
+                    y: attrf(&attrs, "posY"),
+                    z: attrf(&attrs, "posZ"),
+                };
+                let size = V3 {
+                    x: attrf(&attrs, "sizeX").abs(),
+                    y: attrf(&attrs, "sizeY").abs(),
+                    z: attrf(&attrs, "sizeZ").abs(),
+                };
+                if size.x > 0.0 && size.y > 0.0 && size.z > 0.0 {
+                    zones.push(CullZone {
+                        id: attrs
+                            .get("id")
+                            .cloned()
+                            .unwrap_or_else(|| "water_cull".to_string()),
+                        center,
+                        size,
+                    });
+                }
             }
-            let center = V3 {
-                x: attrf(&attrs, "posX"),
-                y: attrf(&attrs, "posY"),
-                z: attrf(&attrs, "posZ"),
-            };
-            let size = V3 {
-                x: attrf(&attrs, "sizeX").abs(),
-                y: attrf(&attrs, "sizeY").abs(),
-                z: attrf(&attrs, "sizeZ").abs(),
-            };
-            (size.x > 0.0 && size.y > 0.0 && size.z > 0.0).then(|| CullZone {
-                id: attrs
-                    .get("id")
-                    .cloned()
-                    .unwrap_or_else(|| "water_cull".to_string()),
-                center,
-                size,
-            })
-        })
-        .collect()
+            Ok(quick_xml::events::Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+    }
+    zones
 }
 
 fn xml(value: &str) -> String {
@@ -200,6 +216,26 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(CULL_MAP_FILE), cull_map_text(&zones)).unwrap();
         assert_eq!(load_cull_zones(&dir.join(CULL_MAP_FILE)), zones);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cull_parser_ignores_comments_and_handles_single_quotes() {
+        let dir = std::env::temp_dir().join(format!("eagle-cull-xml-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(CULL_MAP_FILE),
+            r#"<map>
+                <!-- <cull id="commented" type="water" posX="0" posY="0" posZ="0" sizeX="5" sizeY="5" sizeZ="5" /> -->
+                <cull id='tunnel &amp; pier' type='water' posX='1.5' posY='-2.5' posZ='3.0' sizeX='4' sizeY='5' sizeZ='6' />
+            </map>"#,
+        )
+        .unwrap();
+        let loaded = load_cull_zones(&dir.join(CULL_MAP_FILE));
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "tunnel & pier");
+        assert_eq!(loaded[0].center.x, 1.5);
         let _ = fs::remove_dir_all(dir);
     }
 

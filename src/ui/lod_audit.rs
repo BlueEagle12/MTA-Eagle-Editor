@@ -262,10 +262,9 @@ pub(crate) fn draw_lod_audit_panel(app: &AppState) {
             list.y + 28.0,
             ui_dim(),
         );
-        return;
-    }
-    begin_ui_clip(list);
-    for (row, issue_index) in filtered.into_iter().enumerate() {
+    } else {
+        begin_ui_clip(list);
+        for (row, issue_index) in filtered.into_iter().enumerate() {
         let y = list.y + row as f32 * LOD_AUDIT_ROW_H - app.properties_scroll;
         if y + LOD_AUDIT_ROW_H < list.y || y > list.y + list.h {
             continue;
@@ -335,8 +334,9 @@ pub(crate) fn draw_lod_audit_panel(app: &AppState) {
             11,
             ui_dim(),
         );
+        }
+        end_ui_clip();
     }
-    end_ui_clip();
 
     let max_scroll = lod_audit_scroll_max(app);
     if max_scroll > 0.5 {
@@ -472,7 +472,7 @@ pub(crate) fn handle_lod_audit_click(app: &mut AppState, mouse: Vec2) -> bool {
     let left_click = is_mouse_button_pressed(MouseButton::Left);
     let right_click = is_mouse_button_pressed(MouseButton::Right);
     if !left_click && !right_click {
-        return lod_audit_panel_rect().contains(mouse);
+        return false;
     }
     let list = lod_audit_list_rect();
     if !list.contains(mouse) {

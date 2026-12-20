@@ -17,6 +17,7 @@ use std::{
 use walkdir::WalkDir;
 
 #[allow(
+    clippy::all,
     non_snake_case,
     non_upper_case_globals,
     dead_code,
@@ -375,7 +376,7 @@ use blender_import::*;
 use editor::{history::*, input::*};
 use lighting::bake::*;
 use lighting::vertex::*;
-use render::{radar::*, runtime::*, scene::*};
+use render::{gl_batch::*, radar::*, runtime::*, scene::*, selection_outline::*};
 use resource::{
     archive_rebalance::*,
     classify::*,
@@ -1915,6 +1916,8 @@ struct WorldBatch {
     use_lighting: bool,
     double_sided: bool,
     transparency: TransparencyMode,
+    min: Vec3,
+    max: Vec3,
     first_vertex: usize,
     vertices: usize,
     data: Vec<WorldVertex>,
@@ -2435,6 +2438,9 @@ struct SavedContentSnapshot {
     race_world_center_x: f32,
     race_world_center_y: f32,
     collisions: HashMap<String, CollisionMesh>,
+    eagle_zone_offsets: EagleZoneOffsets,
+    material_emitters: HashMap<String, MaterialEmitter>,
+    shadow_casting: HashMap<String, bool>,
     editing_asset: Option<EditingAsset>,
     editing_modified_entries: BTreeMap<String, Vec<u8>>,
     editing_deleted_entries: BTreeSet<String>,
@@ -2597,6 +2603,7 @@ struct LodGenerationHistorySnapshot {
     txd_assets: BTreeMap<String, (String, Option<Vec<u8>>)>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum UndoState {
     Water(WaterHistorySnapshot),
     Cull(CullHistorySnapshot),
@@ -2615,6 +2622,7 @@ enum UndoState {
     LodGeneration(LodGenerationHistorySnapshot),
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ScopedHistorySnapshot {
     None,
     Water(WaterHistorySnapshot),
@@ -3893,6 +3901,7 @@ struct EditingColState {
 }
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 enum EditingAsset {
     Txd(EditingTxdState),
     Dff(EditingDffState),
@@ -4327,6 +4336,7 @@ struct VehicleBrowserState {
     collapsed_components: HashSet<usize>,
     selected_component: Option<usize>,
     component_rotations: HashMap<usize, V3>,
+    photo_component_targets: HashMap<usize, V3>,
     hovered_gizmo: Option<GizmoAxis>,
     gizmo_drag: Option<VehicleGizmoDrag>,
     selected_part: Option<usize>,
@@ -4405,6 +4415,7 @@ impl Default for VehicleBrowserState {
             collapsed_components: HashSet::new(),
             selected_component: None,
             component_rotations: HashMap::new(),
+            photo_component_targets: HashMap::new(),
             hovered_gizmo: None,
             gizmo_drag: None,
             selected_part: None,
@@ -4506,9 +4517,9 @@ impl Default for SimState {
 }
 
 enum RuntimeState {
-    ProjectPicker(ProjectPicker),
-    Loading(Option<LoadJob>),
-    Editor(AppState),
+    ProjectPicker(Box<ProjectPicker>),
+    Loading(Option<Box<LoadJob>>),
+    Editor(Box<AppState>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5582,10 +5593,10 @@ async fn main() {
     let mut runtime = if options.root_from_cli {
         let mut app = load_app(options, ui_font).await;
         maybe_prompt_autosave_restore(&mut app);
-        RuntimeState::Editor(app)
+        RuntimeState::Editor(Box::new(app))
     } else {
         let icons = load_icons().await;
-        RuntimeState::ProjectPicker(new_project_picker(options, ui_font, icons))
+        RuntimeState::ProjectPicker(Box::new(new_project_picker(options, ui_font, icons)))
     };
 
     loop {
@@ -5613,7 +5624,7 @@ async fn main() {
             RuntimeState::ProjectPicker(picker) => {
                 if let Some(job) = update_project_picker(picker) {
                     draw_loading_resource(&job.root, "Reading archives");
-                    runtime = RuntimeState::Loading(Some(job));
+                    runtime = RuntimeState::Loading(Some(Box::new(job)));
                 } else {
                     draw_project_picker(picker);
                 }
@@ -5639,7 +5650,7 @@ async fn main() {
                         {
                             maybe_prompt_autosave_restore(&mut app);
                         }
-                        runtime = RuntimeState::Editor(app);
+                        runtime = RuntimeState::Editor(Box::new(app));
                     } else {
                         *job_slot = Some(job);
                     }
@@ -5693,7 +5704,7 @@ async fn main() {
                         if source == LoadSceneSource::Saved {
                             maybe_prompt_autosave_restore(&mut app_done);
                         }
-                        *app = app_done;
+                        **app = app_done;
                     } else {
                         app.load_job = Some(job);
                     }
@@ -5886,7 +5897,7 @@ async fn main() {
                     if resized {
                         LAST_SZ.with(|c| c.set(cur));
                     }
-                    if resized || scene_ms + ui_ms > 80.0 {
+                    if perf_logging_enabled() && (resized || scene_ms + ui_ms > 80.0) {
                         eprintln!(
                             "frame timing: {}x{} resized={} scene={:.1}ms ui={:.1}ms drawn_verts={}",
                             cur.0 as i32,
@@ -5909,17 +5920,34 @@ async fn main() {
     }
 }
 
+fn perf_logging_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        env::var("EAGLE_PERF_LOG").is_ok_and(|value| {
+            let trimmed = value.trim();
+            !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+        })
+    })
+}
+
 /// Fixed-function UV1 modulation matches the MTA lightmap shader. Always
 /// restore unit zero for the editor's existing texture paths.
 fn set_lightmap_texture(texture: u32) {
+    thread_local! {
+        static CLAMPED_LIGHTMAPS: std::cell::RefCell<HashSet<u32>> =
+            std::cell::RefCell::new(HashSet::new());
+    }
     unsafe {
         gl::ActiveTexture(gl::TEXTURE1);
         if texture != 0 {
             gl::Enable(gl::TEXTURE_2D);
             gl::BindTexture(gl::TEXTURE_2D, texture);
-            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
-            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
-            gl::TexEnvi(gl::TEXTURE_ENV, gl::TEXTURE_ENV_MODE, gl::MODULATE as i32);
+            let needs_setup = CLAMPED_LIGHTMAPS.with(|set| set.borrow_mut().insert(texture));
+            if needs_setup {
+                gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
+                gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
+                gl::TexEnvi(gl::TEXTURE_ENV, gl::TEXTURE_ENV_MODE, gl::MODULATE as i32);
+            }
         } else {
             gl::BindTexture(gl::TEXTURE_2D, 0);
             gl::Disable(gl::TEXTURE_2D);

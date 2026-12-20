@@ -128,9 +128,11 @@ pub(crate) fn scrollbar_begin_drag(
     metrics: ScrollbarMetrics,
     mouse: Vec2,
 ) -> Option<ScrollbarDrag> {
-    metrics.thumb.contains(mouse).then(|| ScrollbarDrag {
-        grab_offset_y: mouse.y - metrics.thumb.y,
-    })
+    scrollbar_hit_area(metrics.thumb)
+        .contains(mouse)
+        .then(|| ScrollbarDrag {
+            grab_offset_y: mouse.y - metrics.thumb.y,
+        })
 }
 
 pub(crate) fn scrollbar_scroll_for_drag(

@@ -130,8 +130,69 @@ struct PanelDrag {
     start_widths: PanelWidths,
 }
 
+#[cfg(not(test))]
+const PANEL_WIDTHS_PREF_KEY: &str = "panel_widths_v1";
+
+fn encode_panel_widths(preferred: &[Option<PanelWidths>; TAB_COUNT]) -> String {
+    preferred
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, widths)| widths.map(|w| format!("{idx}:{:.1},{:.1}", w.left, w.right)))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn decode_panel_widths(raw: &str) -> [Option<PanelWidths>; TAB_COUNT] {
+    let mut out = [None; TAB_COUNT];
+    for entry in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((idx_str, dims)) = entry.split_once(':') else {
+            continue;
+        };
+        let Ok(idx) = idx_str.trim().parse::<usize>() else {
+            continue;
+        };
+        if idx >= TAB_COUNT {
+            continue;
+        }
+        let Some((left_str, right_str)) = dims.split_once(',') else {
+            continue;
+        };
+        let (Ok(left), Ok(right)) = (
+            left_str.trim().parse::<f32>(),
+            right_str.trim().parse::<f32>(),
+        ) else {
+            continue;
+        };
+        if left.is_finite() && right.is_finite() && left >= 0.0 && right >= 0.0 {
+            out[idx] = Some(PanelWidths { left, right });
+        }
+    }
+    out
+}
+
+#[cfg(not(test))]
+fn load_panel_widths_preference() -> [Option<PanelWidths>; TAB_COUNT] {
+    load_preferences()
+        .get(PANEL_WIDTHS_PREF_KEY)
+        .map(|raw| decode_panel_widths(raw))
+        .unwrap_or([None; TAB_COUNT])
+}
+
+#[cfg(not(test))]
+fn save_panel_widths_preference(preferred: &[Option<PanelWidths>; TAB_COUNT]) {
+    let mut values = load_preferences();
+    let encoded = encode_panel_widths(preferred);
+    if encoded.is_empty() {
+        values.remove(PANEL_WIDTHS_PREF_KEY);
+    } else {
+        values.insert(PANEL_WIDTHS_PREF_KEY.to_string(), encoded);
+    }
+    save_preferences(&values);
+}
+
 struct PanelLayout {
     tab: AppTab,
+    loaded_from_prefs: bool,
     preferred: [Option<PanelWidths>; TAB_COUNT],
     widths: PanelWidths,
     drag: Option<PanelDrag>,
@@ -145,6 +206,7 @@ thread_local! {
     // resizing only updates these small values, never assets or project files.
     static PANEL_LAYOUT: std::cell::RefCell<PanelLayout> = std::cell::RefCell::new(PanelLayout {
         tab: AppTab::Preview,
+        loaded_from_prefs: false,
         preferred: [None; TAB_COUNT],
         widths: PanelWidths::defaults(AppTab::Preview),
         drag: None,
@@ -155,6 +217,13 @@ thread_local! {
 
 pub(crate) fn sync_panel_layout(tab: AppTab) {
     PANEL_LAYOUT.with_borrow_mut(|layout| {
+        if !layout.loaded_from_prefs {
+            layout.loaded_from_prefs = true;
+            #[cfg(not(test))]
+            {
+                layout.preferred = load_panel_widths_preference();
+            }
+        }
         if layout.tab != tab {
             layout.drag = None;
             layout.hovered = None;
@@ -225,6 +294,7 @@ pub(crate) fn update_panel_resize_input(app: &mut AppState, mouse: Vec2) -> bool
         || app.vehicle_browser.component_scroll_drag
         || app.cull_face_drag.is_some()
         || app.navigation_menu_open
+        || app.file_actions_menu_open
         || app.outliner_scroll_drag.is_some()
         || app.asset_browser.resizing
         || app.water_edge_drag.is_some()
@@ -272,6 +342,8 @@ pub(crate) fn update_panel_resize_input(app: &mut AppState, mouse: Vec2) -> bool
                 || !is_mouse_button_down(MouseButton::Left)
             {
                 layout.drag = None;
+                #[cfg(not(test))]
+                save_panel_widths_preference(&layout.preferred);
             }
         } else {
             // Do not intercept a scene drag that merely crosses a divider.
@@ -409,5 +481,23 @@ mod tests {
         assert_ne!(preferred.fit(AppTab::Preview, 1024.0), preferred);
         assert_eq!(preferred.fit(AppTab::Preview, 1600.0), preferred);
         assert_eq!(preferred.fit(AppTab::Validation, 1600.0).right, 0.0);
+    }
+
+    #[test]
+    fn panel_widths_preference_encoding_round_trips_and_ignores_malformed_entries() {
+        let mut preferred = [None; TAB_COUNT];
+        preferred[AppTab::Preview as usize] = Some(PanelWidths {
+            left: 340.5,
+            right: 480.0,
+        });
+        preferred[AppTab::Editing as usize] = Some(PanelWidths {
+            left: 420.0,
+            right: 560.5,
+        });
+        let encoded = encode_panel_widths(&preferred);
+        assert_eq!(decode_panel_widths(&encoded), preferred);
+
+        let noisy = format!("{encoded};bad;999:10,20;0:NaN,50;1:-1,100");
+        assert_eq!(decode_panel_widths(&noisy), preferred);
     }
 }

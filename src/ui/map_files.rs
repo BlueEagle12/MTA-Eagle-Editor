@@ -187,19 +187,29 @@ pub(crate) fn assign_selected_destination(app: &mut AppState, zone: &str) -> Res
     commit_world_history(app, "Change Placement File", before);
     Ok(())
 }
+pub(crate) fn update_map_files_open_trigger(app: &mut AppState, mouse: Vec2) -> bool {
+    if app.map_dialog.is_some() {
+        return false;
+    }
+    if is_mouse_button_pressed(MouseButton::Left)
+        && ((app.active_tab == AppTab::Scene
+            && inspector_panel_content_rect().contains(mouse)
+            && map_files_button_rect(app).contains(mouse))
+            || (app.active_tab == AppTab::Preview
+                && app.properties_tab == PropertiesTab::Element
+                && properties_content_rect().contains(mouse)
+                && app.placements.get(app.selected).is_some()
+                && !selection_has_default_world(app)
+                && element_destination_rect(app).contains(mouse)))
+    {
+        open_map_files_dialog(app);
+        return true;
+    }
+    false
+}
+
 pub(crate) fn update_map_files_input(app: &mut AppState, mouse: Vec2) -> bool {
     if app.map_dialog.is_none() {
-        if is_mouse_button_pressed(MouseButton::Left)
-            && ((app.active_tab == AppTab::Scene && map_files_button_rect(app).contains(mouse))
-                || (app.active_tab == AppTab::Preview
-                    && app.properties_tab == PropertiesTab::Element
-                    && app.placements.get(app.selected).is_some()
-                    && !selection_has_default_world(app)
-                    && element_destination_rect(app).contains(mouse)))
-        {
-            open_map_files_dialog(app);
-            return true;
-        }
         return false;
     }
     if is_key_pressed(KeyCode::Escape)

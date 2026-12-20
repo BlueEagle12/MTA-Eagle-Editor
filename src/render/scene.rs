@@ -127,6 +127,7 @@ fn sort_visible_cells_nearest_first(cells: &mut [VisibleCell]) {
     });
 }
 
+#[cfg(test)]
 fn sort_blend_segments_farthest_first(segments: &mut [VisibleBlendSegment]) {
     segments.sort_unstable_by(|a, b| {
         b.0.partial_cmp(&a.0)
@@ -134,6 +135,39 @@ fn sort_blend_segments_farthest_first(segments: &mut [VisibleBlendSegment]) {
             // Preserve the insertion order formerly supplied by stable sort
             // when two segments have the same depth.
             .then_with(|| a.4.cmp(&b.4))
+    });
+}
+
+fn sort_blend_segments_for_draw(segments: &mut [VisibleBlendSegment]) {
+    // Keep exact per-segment depth sorting within 150m of the camera; beyond
+    // 150m quantize into 32m depth bands and group by (cell, batch, segment)
+    // so distant alpha meshes coalesce into far fewer VAO/texture switches.
+    const EXACT_SORT_DIST_SQ: f32 = 150.0 * 150.0;
+    const BAND_METERS: f32 = 32.0;
+    segments.sort_unstable_by(|a, b| {
+        let a_near = a.0 < EXACT_SORT_DIST_SQ;
+        let b_near = b.0 < EXACT_SORT_DIST_SQ;
+        match (a_near, b_near) {
+            (false, true) => std::cmp::Ordering::Less,
+            (true, false) => std::cmp::Ordering::Greater,
+            (true, true) => {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+                    .then_with(|| a.4.cmp(&b.4))
+            }
+            (false, false) => {
+                let band_a = (a.0.sqrt() / BAND_METERS) as u32;
+                let band_b = (b.0.sqrt() / BAND_METERS) as u32;
+                band_b
+                    .cmp(&band_a)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+                    .then_with(|| a.4.cmp(&b.4))
+            }
+        }
     });
 }
 
@@ -216,6 +250,17 @@ pub(crate) fn aabb_in_frustum(planes: &[Plane; 6], min: Vec3, max: Vec3) -> bool
             if plane.normal.z >= 0.0 { max.z } else { min.z },
         );
         plane.normal.dot(p) + plane.d >= 0.0
+    })
+}
+
+fn aabb_fully_in_frustum(planes: &[Plane; 6], min: Vec3, max: Vec3) -> bool {
+    planes.iter().all(|plane| {
+        let n = vec3(
+            if plane.normal.x >= 0.0 { min.x } else { max.x },
+            if plane.normal.y >= 0.0 { min.y } else { max.y },
+            if plane.normal.z >= 0.0 { min.z } else { max.z },
+        );
+        plane.normal.dot(n) + plane.d >= 0.0
     })
 }
 
@@ -389,6 +434,7 @@ fn delete_world_cell_vbo(cell: &mut WorldCell) -> bool {
         return false;
     }
     unsafe {
+        evict_world_vbo_vaos(cell.vbo);
         gl::DeleteBuffers(1, &cell.vbo);
     }
     cell.vbo = 0;
@@ -618,21 +664,9 @@ pub(crate) fn draw_world_cell_set(
         });
     }
     let sort_started = diagnostics.then(Instant::now);
-    let remaining_parts = part_budget.saturating_sub(*drawn_parts);
-    let remaining_vertices = vertex_budget.saturating_sub(*drawn_vertices);
-    if order
-        .iter()
-        .map(|(_, index)| cells[*index].vertices)
-        .sum::<usize>()
-        > remaining_vertices
-        || order
-            .iter()
-            .map(|(_, index)| cells[*index].parts)
-            .sum::<usize>()
-            > remaining_parts
-    {
-        sort_visible_cells_nearest_first(&mut order);
-    }
+    // Always sort visible cells nearest-first so foreground buildings populate
+    // the depth buffer first and GPU Early-Z rejects occluded cells behind them.
+    sort_visible_cells_nearest_first(&mut order);
     if let Some(started) = sort_started {
         update_viewport_diagnostics(|sample| {
             sample.sort_ms += started.elapsed().as_secs_f64() * 1000.0;
@@ -669,30 +703,39 @@ pub(crate) fn draw_world_cell_set(
             if diagnostics {
                 submitted_cells += 1;
             }
+            let cell_fully_inside = aabb_fully_in_frustum(frustum, cell.min, cell.max);
+            let mut has_blend = false;
             for batch in &cell.batches {
+                if !cell_fully_inside && !aabb_in_frustum(frustum, batch.min, batch.max) {
+                    continue;
+                }
                 if batch.transparency != TransparencyMode::Blend {
                     state.set_pass(WorldPassState::Solid(batch.transparency));
                     state.draw_batch(batch, cell.vbo, None);
                 } else {
-                    // A texture may contain both solid wall pixels and a small
-                    // translucent region. Populate depth for its fully opaque
-                    // texels so that one alpha face cannot turn the rest of the
-                    // DFF into depthless geometry.
-                    state.set_pass(WorldPassState::BlendOpaque);
-                    state.draw_batch(batch, cell.vbo, None);
+                    has_blend = true;
                 }
             }
-            for (batch_idx, batch) in cell.batches.iter().enumerate() {
-                if batch.transparency == TransparencyMode::Blend {
-                    for (segment_idx, segment) in batch.blend_segments.iter().enumerate() {
-                        let insertion_order = visible_blend_segments.len();
-                        visible_blend_segments.push((
-                            (segment.center - cam).length_squared(),
-                            idx,
-                            batch_idx,
-                            segment_idx,
-                            insertion_order,
-                        ));
+            if has_blend {
+                // Draw BlendOpaque batches together instead of ping-ponging
+                // pass state between Solid and BlendOpaque inside each cell.
+                state.set_pass(WorldPassState::BlendOpaque);
+                for (batch_idx, batch) in cell.batches.iter().enumerate() {
+                    if batch.transparency == TransparencyMode::Blend {
+                        if !cell_fully_inside && !aabb_in_frustum(frustum, batch.min, batch.max) {
+                            continue;
+                        }
+                        state.draw_batch(batch, cell.vbo, None);
+                        for (segment_idx, segment) in batch.blend_segments.iter().enumerate() {
+                            let insertion_order = visible_blend_segments.len();
+                            visible_blend_segments.push((
+                                (segment.center - cam).length_squared(),
+                                idx,
+                                batch_idx,
+                                segment_idx,
+                                insertion_order,
+                            ));
+                        }
                     }
                 }
             }
@@ -706,7 +749,7 @@ pub(crate) fn draw_world_cell_set(
             });
         }
         let blend_sort_started = diagnostics.then(Instant::now);
-        sort_blend_segments_farthest_first(&mut visible_blend_segments);
+        sort_blend_segments_for_draw(&mut visible_blend_segments);
         if let Some(started) = blend_sort_started {
             update_viewport_diagnostics(|sample| {
                 sample.sort_ms += started.elapsed().as_secs_f64() * 1000.0;
@@ -714,14 +757,35 @@ pub(crate) fn draw_world_cell_set(
         }
         let blend_submit_started = diagnostics.then(Instant::now);
         state.set_pass(WorldPassState::BlendColor);
-        for &(_, cell_idx, batch_idx, segment_idx, _) in &visible_blend_segments {
+        let mut cursor = 0usize;
+        while cursor < visible_blend_segments.len() {
+            let (_, cell_idx, batch_idx, segment_idx, _) = visible_blend_segments[cursor];
             let batch = &cells[cell_idx].batches[batch_idx];
-            state.draw_batch(
-                batch,
-                cells[cell_idx].vbo,
-                Some(&batch.blend_segments[segment_idx]),
-            );
+            let first_seg = &batch.blend_segments[segment_idx];
+            let merged_first = first_seg.first_vertex;
+            let mut merged_vertices = first_seg.vertices;
+            cursor += 1;
+            while cursor < visible_blend_segments.len() {
+                let (_, next_cell, next_batch, next_seg_idx, _) = visible_blend_segments[cursor];
+                if next_cell != cell_idx || next_batch != batch_idx {
+                    break;
+                }
+                let next_seg = &batch.blend_segments[next_seg_idx];
+                if merged_first.saturating_add(merged_vertices) != next_seg.first_vertex {
+                    break;
+                }
+                merged_vertices = merged_vertices.saturating_add(next_seg.vertices);
+                cursor += 1;
+            }
+            let merged = WorldBlendSegment {
+                first_vertex: merged_first,
+                vertices: merged_vertices,
+                center: first_seg.center,
+            };
+            state.draw_batch(batch, cells[cell_idx].vbo, Some(&merged));
         }
+        unbind_world_shader();
+        unbind_world_vao();
         gl::Enable(gl::CULL_FACE);
         gl::LightModeli(gl::LIGHT_MODEL_TWO_SIDE, gl::FALSE as i32);
         gl::Disable(gl::BLEND);
@@ -786,21 +850,9 @@ fn draw_world_cell_classification_set(
         });
     }
     let sort_started = diagnostics.then(Instant::now);
-    let remaining_parts = part_budget.saturating_sub(*drawn_parts);
-    let remaining_vertices = vertex_budget.saturating_sub(*drawn_vertices);
-    if order
-        .iter()
-        .map(|(_, index)| cells[*index].vertices)
-        .sum::<usize>()
-        > remaining_vertices
-        || order
-            .iter()
-            .map(|(_, index)| cells[*index].parts)
-            .sum::<usize>()
-            > remaining_parts
-    {
-        sort_visible_cells_nearest_first(&mut order);
-    }
+    // Always sort visible cells nearest-first so foreground buildings populate
+    // the depth buffer first and GPU Early-Z rejects occluded cells behind them.
+    sort_visible_cells_nearest_first(&mut order);
     if let Some(started) = sort_started {
         update_viewport_diagnostics(|sample| {
             sample.sort_ms += started.elapsed().as_secs_f64() * 1000.0;
@@ -904,6 +956,15 @@ enum WorldPassState {
 struct WorldDrawState {
     immediate: bool,
     color_mode: WorldVertexColorMode,
+    has_plugins: bool,
+    shader: Option<WorldShaderProgram>,
+    fog: WorldFogParams,
+    shader_bound: bool,
+    shader_use_lighting: Option<bool>,
+    shader_double_sided: Option<bool>,
+    shader_has_diffuse: Option<bool>,
+    shader_has_lightmap: Option<bool>,
+    shader_alpha_cutoff: Option<f32>,
     pass: Option<WorldPassState>,
     double_sided: Option<bool>,
     use_lighting: Option<bool>,
@@ -923,9 +984,30 @@ pub(crate) enum WorldVertexColorMode {
 
 impl WorldDrawState {
     fn new(immediate: bool, color_mode: WorldVertexColorMode, diagnostics: bool) -> Self {
+        let has_plugins = color_mode == WorldVertexColorMode::Shaded && has_material_previews();
+        let (shader, fog) = if !immediate {
+            match unsafe { ensure_world_shader_program() } {
+                Some((program, fog)) => (Some(program), fog),
+                None => (None, WorldFogParams::default()),
+            }
+        } else {
+            (None, WorldFogParams::default())
+        };
+        if color_mode != WorldVertexColorMode::Shaded {
+            reset_material_preview();
+        }
         Self {
             immediate,
             color_mode,
+            has_plugins,
+            shader,
+            fog,
+            shader_bound: false,
+            shader_use_lighting: None,
+            shader_double_sided: None,
+            shader_has_diffuse: None,
+            shader_has_lightmap: None,
+            shader_alpha_cutoff: None,
             pass: None,
             double_sided: None,
             use_lighting: None,
@@ -953,24 +1035,108 @@ impl WorldDrawState {
         }
     }
 
+    fn alpha_cutoff(&self) -> f32 {
+        match self.pass {
+            Some(WorldPassState::Solid(TransparencyMode::Blend)) => 0.0,
+            Some(WorldPassState::Solid(TransparencyMode::Opaque | TransparencyMode::Cutout)) => {
+                0.08
+            }
+            Some(WorldPassState::BlendOpaque) => 0.98,
+            Some(WorldPassState::BlendColor) => 0.01,
+            None => 0.08,
+        }
+    }
+
     fn draw_batch(&mut self, batch: &WorldBatch, vbo: u32, segment: Option<&WorldBlendSegment>) {
         unsafe {
+            let use_lighting =
+                self.color_mode == WorldVertexColorMode::Shaded && batch.use_lighting;
+            let lightmap_texture = if self.color_mode == WorldVertexColorMode::Shaded {
+                batch.lightmap_texture
+            } else {
+                0
+            };
+            let plugin_bound = if self.has_plugins {
+                let bound = bind_material_preview(batch.texture, lightmap_texture);
+                if bound {
+                    self.shader_bound = false;
+                }
+                bound
+            } else {
+                false
+            };
+
+            let shader_active = if !plugin_bound && let Some(program) = self.shader {
+                let has_diffuse = batch.texture != 0;
+                let has_lightmap = lightmap_texture != 0;
+                let alpha_cutoff = self.alpha_cutoff();
+                if !self.shader_bound {
+                    gl::UseProgram(program.id);
+                    gl::Uniform1i(program.u_diffuse, 0);
+                    gl::Uniform1i(program.u_lightmap, 1);
+                    gl::Uniform1i(program.u_fog_enabled, i32::from(self.fog.enabled));
+                    gl::Uniform1f(program.u_fog_start, self.fog.start);
+                    gl::Uniform1f(program.u_fog_end, self.fog.end);
+                    gl::Uniform3f(
+                        program.u_fog_color,
+                        self.fog.color[0],
+                        self.fog.color[1],
+                        self.fog.color[2],
+                    );
+                    self.shader_bound = true;
+                    self.shader_use_lighting = None;
+                    self.shader_double_sided = None;
+                    self.shader_has_diffuse = None;
+                    self.shader_has_lightmap = None;
+                    self.shader_alpha_cutoff = None;
+                }
+                if self.shader_use_lighting != Some(use_lighting) {
+                    gl::Uniform1i(program.u_use_lighting, i32::from(use_lighting));
+                    self.shader_use_lighting = Some(use_lighting);
+                }
+                if self.shader_double_sided != Some(batch.double_sided) {
+                    gl::Uniform1i(program.u_double_sided, i32::from(batch.double_sided));
+                    self.shader_double_sided = Some(batch.double_sided);
+                }
+                if self.shader_has_diffuse != Some(has_diffuse) {
+                    gl::Uniform1i(program.u_has_diffuse, i32::from(has_diffuse));
+                    self.shader_has_diffuse = Some(has_diffuse);
+                }
+                if self.shader_has_lightmap != Some(has_lightmap) {
+                    gl::Uniform1i(program.u_has_lightmap, i32::from(has_lightmap));
+                    self.shader_has_lightmap = Some(has_lightmap);
+                }
+                if self.shader_alpha_cutoff != Some(alpha_cutoff) {
+                    gl::Uniform1f(program.u_alpha_cutoff, alpha_cutoff);
+                    self.shader_alpha_cutoff = Some(alpha_cutoff);
+                }
+                true
+            } else {
+                if self.shader_bound && !plugin_bound {
+                    gl::UseProgram(0);
+                    self.shader_bound = false;
+                }
+                false
+            };
+
             if self.double_sided != Some(batch.double_sided) {
                 if batch.double_sided {
                     gl::Disable(gl::CULL_FACE);
-                    gl::LightModeli(gl::LIGHT_MODEL_TWO_SIDE, gl::TRUE as i32);
+                    if !shader_active {
+                        gl::LightModeli(gl::LIGHT_MODEL_TWO_SIDE, gl::TRUE as i32);
+                    }
                 } else {
                     gl::Enable(gl::CULL_FACE);
-                    gl::LightModeli(gl::LIGHT_MODEL_TWO_SIDE, gl::FALSE as i32);
+                    if !shader_active {
+                        gl::LightModeli(gl::LIGHT_MODEL_TWO_SIDE, gl::FALSE as i32);
+                    }
                 }
                 self.double_sided = Some(batch.double_sided);
                 if self.diagnostics {
                     self.state_changes += 1;
                 }
             }
-            let use_lighting =
-                self.color_mode == WorldVertexColorMode::Shaded && batch.use_lighting;
-            if self.use_lighting != Some(use_lighting) {
+            if !shader_active && self.use_lighting != Some(use_lighting) {
                 if use_lighting {
                     gl::Enable(gl::LIGHTING);
                 } else {
@@ -983,10 +1149,12 @@ impl WorldDrawState {
             }
             if self.texture != Some(batch.texture) {
                 if batch.texture != 0 {
-                    gl::Enable(gl::TEXTURE_2D);
+                    if !shader_active {
+                        gl::Enable(gl::TEXTURE_2D);
+                        gl::Color4f(1.0, 1.0, 1.0, 1.0);
+                    }
                     gl::BindTexture(gl::TEXTURE_2D, batch.texture);
-                    gl::Color4f(1.0, 1.0, 1.0, 1.0);
-                } else {
+                } else if !shader_active {
                     gl::Disable(gl::TEXTURE_2D);
                     gl::Color4f(0.78, 0.78, 0.74, 1.0);
                 }
@@ -996,22 +1164,12 @@ impl WorldDrawState {
                 }
             }
 
-            let lightmap_texture = if self.color_mode == WorldVertexColorMode::Shaded {
-                batch.lightmap_texture
-            } else {
-                0
-            };
             if self.lightmap_texture != Some(lightmap_texture) {
                 set_lightmap_texture(lightmap_texture);
                 self.lightmap_texture = Some(lightmap_texture);
                 if self.diagnostics {
                     self.state_changes += 1;
                 }
-            }
-            if self.color_mode == WorldVertexColorMode::Shaded {
-                bind_material_preview(batch.texture, lightmap_texture);
-            } else {
-                reset_material_preview();
             }
             let (local_first_vertex, vertices) = segment
                 .map(|segment| (segment.first_vertex, segment.vertices))
@@ -1020,7 +1178,11 @@ impl WorldDrawState {
                 draw_world_batch_immediate(batch, local_first_vertex, vertices, self.color_mode);
             } else {
                 if self.vbo != vbo {
-                    bind_world_vbo(vbo, self.color_mode);
+                    let color_mode = self.color_mode;
+                    bind_world_vbo_vao(vbo, color_mode, || {
+                        enable_world_client_arrays();
+                        bind_world_vbo(vbo, color_mode);
+                    });
                     self.vbo = vbo;
                     if self.diagnostics {
                         self.state_changes += 1;
@@ -1352,96 +1514,247 @@ fn background_scenery_matrix(
     }
 }
 
-fn draw_background_scenery(app: &AppState) -> (usize, usize, usize) {
-    let mut placements = 0;
-    let mut parts = 0;
-    let mut vertices = 0;
-    unsafe {
-        gl::PushAttrib(gl::ALL_ATTRIB_BITS);
-    }
-    for (index, placement) in app.placements.iter().enumerate() {
-        if !placement_is_background_scenery(placement) || !is_visible_element(app, index) {
-            continue;
-        }
-        let Some(mesh) = element_mesh(app, placement) else {
-            continue;
-        };
-        let mut order: Vec<_> = (0..mesh.parts.len()).collect();
-        // Halo sky layers are authored in dome/planets/ring/cloud order.
-        // Preserve DFF face order instead of sorting them by world distance.
-        order.sort_by_key(|index| {
-            mesh.parts[*index]
-                .face_indices
-                .iter()
-                .copied()
-                .min()
-                .unwrap_or(usize::MAX)
-        });
-        unsafe {
-            gl::Disable(gl::DEPTH_TEST);
-            gl::Disable(gl::FOG);
-            gl::Disable(gl::LIGHTING);
-            if placement_disable_backface_culling(placement, &app.definitions) {
-                gl::Disable(gl::CULL_FACE);
-            } else {
-                gl::Enable(gl::CULL_FACE);
-            }
-            gl::PushMatrix();
-            gl::MultMatrixf(
-                background_scenery_matrix(placement, &app.definitions, app.camera.pos)
-                    .to_cols_array()
-                    .as_ptr(),
-            );
-            for index in order {
-                let part = &mesh.parts[index];
-                set_transparency_state(part.transparency);
-                gl::DepthMask(gl::FALSE);
-                draw_render_part_immediate(part, placement_alpha(placement), V3::default());
-                parts += 1;
-                vertices += part.vertices;
-            }
-            gl::PopMatrix();
-        }
-        placements += 1;
-    }
-    unsafe {
-        gl::PopAttrib();
-    }
-    (placements, parts, vertices)
+#[derive(Default)]
+struct DynamicPlacementIndex {
+    generation: u64,
+    placements_ptr: usize,
+    placements_len: usize,
+    definitions_len: usize,
+    background: Vec<usize>,
+    follow_camera: Vec<usize>,
 }
 
-fn draw_camera_following_placements(app: &AppState) -> (usize, usize, usize) {
+static DYNAMIC_PLACEMENT_INDEX_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn invalidate_dynamic_placement_index() {
+    DYNAMIC_PLACEMENT_INDEX_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+thread_local! {
+    static DYNAMIC_PLACEMENT_INDEX: std::cell::RefCell<DynamicPlacementIndex> =
+        std::cell::RefCell::new(DynamicPlacementIndex::default());
+}
+
+fn with_dynamic_placement_index<R>(app: &AppState, f: impl FnOnce(&[usize], &[usize]) -> R) -> R {
+    let generation = DYNAMIC_PLACEMENT_INDEX_GENERATION.load(std::sync::atomic::Ordering::Relaxed);
+    let ptr = app.placements.as_ptr() as usize;
+    let plen = app.placements.len();
+    let dlen = app.definitions.len();
+    DYNAMIC_PLACEMENT_INDEX.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.generation != generation
+            || cache.placements_ptr != ptr
+            || cache.placements_len != plen
+            || cache.definitions_len != dlen
+        {
+            cache.background.clear();
+            cache.follow_camera.clear();
+            for (index, placement) in app.placements.iter().enumerate() {
+                if placement_is_background_scenery(placement) {
+                    cache.background.push(index);
+                } else if placement_follows_camera(placement, &app.definitions) {
+                    cache.follow_camera.push(index);
+                }
+            }
+            cache.generation = generation;
+            cache.placements_ptr = ptr;
+            cache.placements_len = plen;
+            cache.definitions_len = dlen;
+        }
+        f(&cache.background, &cache.follow_camera)
+    })
+}
+
+fn draw_background_scenery(app: &AppState) -> (usize, usize, usize) {
+    with_dynamic_placement_index(app, |background, _| {
+        if background.is_empty() {
+            return (0, 0, 0);
+        }
+        let mut placements = 0;
+        let mut parts = 0;
+        let mut vertices = 0;
+        let mut pushed_attrib = false;
+        for &index in background {
+            let Some(placement) = app.placements.get(index) else {
+                continue;
+            };
+            if !is_visible_element(app, index) {
+                continue;
+            }
+            let Some(mesh) = element_mesh(app, placement) else {
+                continue;
+            };
+            if !pushed_attrib {
+                unsafe {
+                    gl::PushAttrib(gl::ALL_ATTRIB_BITS);
+                }
+                pushed_attrib = true;
+            }
+            let mut order: Vec<_> = (0..mesh.parts.len()).collect();
+            // Halo sky layers are authored in dome/planets/ring/cloud order.
+            // Preserve DFF face order instead of sorting them by world distance.
+            order.sort_by_key(|index| {
+                mesh.parts[*index]
+                    .face_indices
+                    .iter()
+                    .copied()
+                    .min()
+                    .unwrap_or(usize::MAX)
+            });
+            unsafe {
+                gl::Disable(gl::DEPTH_TEST);
+                gl::Disable(gl::FOG);
+                gl::Disable(gl::LIGHTING);
+                if placement_disable_backface_culling(placement, &app.definitions) {
+                    gl::Disable(gl::CULL_FACE);
+                } else {
+                    gl::Enable(gl::CULL_FACE);
+                }
+                gl::PushMatrix();
+                gl::MultMatrixf(
+                    background_scenery_matrix(placement, &app.definitions, app.camera.pos)
+                        .to_cols_array()
+                        .as_ptr(),
+                );
+                for index in order {
+                    let part = &mesh.parts[index];
+                    set_transparency_state(part.transparency);
+                    gl::DepthMask(gl::FALSE);
+                    draw_render_part_immediate(part, placement_alpha(placement), V3::default());
+                    parts += 1;
+                    vertices += part.vertices;
+                }
+                gl::PopMatrix();
+            }
+            placements += 1;
+        }
+        if pushed_attrib {
+            unsafe {
+                gl::PopAttrib();
+            }
+        }
+        (placements, parts, vertices)
+    })
+}
+
+fn draw_dragged_element_placements(app: &AppState) -> (usize, usize, usize) {
+    let Some(drag) = app.gizmo_drag.as_ref() else {
+        return (0, 0, 0);
+    };
+    if drag.target != GizmoTarget::Element || drag.element_start_positions.is_empty() {
+        return (0, 0, 0);
+    }
+    let ambient_lift = scene_ambient_lift_from_timecyc(&app.timecyc);
     let mut placements = 0;
     let mut parts = 0;
     let mut vertices = 0;
-    for (index, placement) in app.placements.iter().enumerate() {
-        if placement_is_background_scenery(placement)
-            || !placement_follows_camera(placement, &app.definitions)
-            || !is_visible_element(app, index)
+    for &(index, _) in &drag.element_start_positions {
+        let Some(placement) = app.placements.get(index) else {
+            continue;
+        };
+        if !is_visible_element(app, index)
+            || placement_is_background_scenery(placement)
+            || placement_follows_camera(placement, &app.definitions)
         {
             continue;
         }
         let Some(mesh) = element_mesh(app, placement) else {
             continue;
         };
-        unsafe {
-            gl::PushMatrix();
-            gl::Translatef(app.camera.pos.x, app.camera.pos.y, app.camera.pos.z);
-        }
         let (p, v) = draw_placement_render_mesh(
             placement,
             mesh,
             placement_disable_backface_culling(placement, &app.definitions),
-            scene_ambient_lift_from_timecyc(&app.timecyc),
+            ambient_lift,
         );
-        unsafe {
-            gl::PopMatrix();
-        }
         placements += 1;
         parts += p;
         vertices += v;
     }
     (placements, parts, vertices)
+}
+
+fn draw_dragged_element_placements_view_mode(app: &AppState) -> (usize, usize, usize) {
+    let Some(drag) = app.gizmo_drag.as_ref() else {
+        return (0, 0, 0);
+    };
+    if drag.target != GizmoTarget::Element || drag.element_start_positions.is_empty() {
+        return (0, 0, 0);
+    }
+    let mut placements = 0;
+    let mut parts = 0;
+    let mut vertices = 0;
+    for &(index, _) in &drag.element_start_positions {
+        let Some(placement) = app.placements.get(index) else {
+            continue;
+        };
+        if !is_visible_element(app, index)
+            || placement_is_background_scenery(placement)
+            || placement_follows_camera(placement, &app.definitions)
+        {
+            continue;
+        }
+        let Some(mesh) = element_mesh(app, placement) else {
+            continue;
+        };
+        let txd_name = app
+            .definitions
+            .get(&placement.id)
+            .and_then(definition_txd_name_from_attrs);
+        let (p, v) = draw_placement_render_mesh_view_mode(
+            placement,
+            mesh,
+            placement_disable_backface_culling(placement, &app.definitions),
+            app.viewport_render_mode,
+            &app.material_classes,
+            txd_name,
+            app.collision_generation_fallback_material,
+        );
+        placements += 1;
+        parts += p;
+        vertices += v;
+    }
+    (placements, parts, vertices)
+}
+
+fn draw_camera_following_placements(app: &AppState) -> (usize, usize, usize) {
+    with_dynamic_placement_index(app, |_, follow_camera| {
+        if follow_camera.is_empty() {
+            return (0, 0, 0);
+        }
+        let mut placements = 0;
+        let mut parts = 0;
+        let mut vertices = 0;
+        for &index in follow_camera {
+            let Some(placement) = app.placements.get(index) else {
+                continue;
+            };
+            if !is_visible_element(app, index) {
+                continue;
+            }
+            let Some(mesh) = element_mesh(app, placement) else {
+                continue;
+            };
+            unsafe {
+                gl::PushMatrix();
+                gl::Translatef(app.camera.pos.x, app.camera.pos.y, app.camera.pos.z);
+            }
+            let (p, v) = draw_placement_render_mesh(
+                placement,
+                mesh,
+                placement_disable_backface_culling(placement, &app.definitions),
+                scene_ambient_lift_from_timecyc(&app.timecyc),
+            );
+            unsafe {
+                gl::PopMatrix();
+            }
+            placements += 1;
+            parts += p;
+            vertices += v;
+        }
+        (placements, parts, vertices)
+    })
 }
 
 pub(crate) fn draw_placement_render_mesh(
@@ -2524,10 +2837,10 @@ pub(crate) fn build_world_cells_for_keys(
             let (texture, lightmap_texture, use_lighting, double_sided, transparency) = *key;
             (
                 transparency == TransparencyMode::Blend,
+                lightmap_texture,
                 double_sided,
                 use_lighting,
                 texture,
-                lightmap_texture,
             )
         });
         let combined_len: usize = groups.iter().map(|(_, (data, _, _))| data.len()).sum();
@@ -2538,6 +2851,17 @@ pub(crate) fn build_world_cells_for_keys(
             (data, blend_segments, classification_segments),
         ) in groups
         {
+            let mut batch_min = Vec3::splat(f32::INFINITY);
+            let mut batch_max = Vec3::splat(f32::NEG_INFINITY);
+            for vertex in &data {
+                let p = vec3(vertex.position[0], vertex.position[1], vertex.position[2]);
+                batch_min = batch_min.min(p);
+                batch_max = batch_max.max(p);
+            }
+            if !batch_min.is_finite() || !batch_max.is_finite() {
+                batch_min = cell.min;
+                batch_max = cell.max;
+            }
             let first_vertex = next_vertex;
             let vertices = data.len();
             next_vertex = next_vertex.saturating_add(vertices);
@@ -2547,6 +2871,8 @@ pub(crate) fn build_world_cells_for_keys(
                 use_lighting,
                 double_sided,
                 transparency,
+                min: batch_min,
+                max: batch_max,
                 first_vertex,
                 vertices,
                 // Compact CPU data is the backing store for runtime VBO
@@ -2632,18 +2958,18 @@ pub(crate) fn collision_shaded_color(color: [f32; 4], normal: Vec3) -> [f32; 4] 
 
 fn vertex_marker_alpha(camera_pos: Vec3, point: Vec3) -> f32 {
     let distance = camera_pos.distance(point);
-    let near = 25.0;
-    let far = 100.0;
+    let near = 16.0;
+    let far = 65.0;
     if distance >= far {
         0.0
     } else {
         let t = ((far - distance) / (far - near)).clamp(0.0, 1.0);
-        t * t * 0.85
+        t * t * 0.52
     }
 }
 
 fn vertex_marker_size(alpha: f32) -> f32 {
-    1.0 + alpha * 3.0
+    1.25 + alpha * 3.0
 }
 
 fn draw_nearby_points(points: impl Iterator<Item = Vec3>, camera_pos: Vec3, color: [f32; 3]) {
@@ -3061,6 +3387,31 @@ pub(crate) fn draw_hovered_collision_vertex(
 }
 
 fn draw_collision_mesh_edges(mesh: &CollisionMesh) {
+    // Two-pass dark halo + bright core so edges stay crisp over white/beige
+    // surfaces (dark outer stroke), mid-tones, and dark shadows (bright core).
+    let mut visited = HashSet::with_capacity(mesh.faces.len().saturating_mul(2));
+    let mut edges = Vec::with_capacity(mesh.faces.len().saturating_mul(2));
+    for face in &mesh.faces {
+        let idxs = [face.a as usize, face.b as usize, face.c as usize];
+        let Some((a, b, c)) = collision_face_points(mesh, face) else {
+            continue;
+        };
+        for ((ia, ib), (p, q)) in [
+            ((idxs[0], idxs[1]), (a, b)),
+            ((idxs[1], idxs[2]), (b, c)),
+            ((idxs[2], idxs[0]), (c, a)),
+        ] {
+            let key = if ia <= ib { (ia, ib) } else { (ib, ia) };
+            if visited.insert(key) {
+                edges.push((p, q));
+            }
+        }
+    }
+    if edges.is_empty() {
+        return;
+    }
+    let dark = [0.03, 0.04, 0.06, 0.78];
+    let light = [0.90, 0.95, 1.0, 0.58];
     unsafe {
         gl::Enable(gl::DEPTH_TEST);
         gl::Disable(gl::TEXTURE_2D);
@@ -3068,19 +3419,18 @@ fn draw_collision_mesh_edges(mesh: &CollisionMesh) {
         gl::Disable(gl::CULL_FACE);
         gl::Enable(gl::BLEND);
         gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
-        gl::LineWidth(1.0);
-        gl::Color4f(0.02, 0.03, 0.04, 0.62);
-        gl::Begin(gl::LINES);
-        for face in &mesh.faces {
-            let Some((a, b, c)) = collision_face_points(mesh, face) else {
-                continue;
-            };
-            for (p, q) in [(a, b), (b, c), (c, a)] {
-                gl::Vertex3f(p.x, p.y, p.z);
-                gl::Vertex3f(q.x, q.y, q.z);
+        gl::LineWidth(2.2);
+        draw_dynamic_batch(gl::LINES, |batch| {
+            for &(p, q) in &edges {
+                batch.push_line(p, q, dark);
             }
-        }
-        gl::End();
+        });
+        gl::LineWidth(1.0);
+        draw_dynamic_batch(gl::LINES, |batch| {
+            for &(p, q) in &edges {
+                batch.push_line(p, q, light);
+            }
+        });
         gl::Disable(gl::BLEND);
         gl::Enable(gl::CULL_FACE);
     }
@@ -3198,34 +3548,68 @@ pub(crate) fn draw_collision_mesh_with_options(
         draw_collision_primitives(mesh);
     }
     unsafe {
-        gl::Begin(gl::TRIANGLES);
-        for (idx, face) in mesh.faces.iter().enumerate() {
-            let Some((a, b, c)) = collision_face_points(mesh, face) else {
-                continue;
-            };
-            let color = if show_face_selection
-                && (selected_face == Some(idx) || selected_faces.contains(&idx))
-            {
-                [1.0, 0.78, 0.14, 1.0]
-            } else {
-                collision_material_color(face.material, 1.0)
-            };
-            let local_normal = (b - a).cross(c - a);
-            let normal = transform_normal_gl(
-                model_cols,
-                V3 {
-                    x: local_normal.x,
-                    y: local_normal.y,
-                    z: local_normal.z,
-                },
-            );
-            let color = collision_shaded_color(color, normal);
-            gl::Color4f(color[0], color[1], color[2], color[3]);
+        gl::Enable(gl::POLYGON_OFFSET_FILL);
+        gl::PolygonOffset(1.0, 1.0);
+        draw_dynamic_batch(gl::TRIANGLES, |batch| {
+            for (idx, face) in mesh.faces.iter().enumerate() {
+                let Some((a, b, c)) = collision_face_points(mesh, face) else {
+                    continue;
+                };
+                let color = if show_face_selection
+                    && (selected_face == Some(idx) || selected_faces.contains(&idx))
+                {
+                    [1.0, 0.78, 0.14, 1.0]
+                } else {
+                    collision_material_color(face.material, 1.0)
+                };
+                let local_normal = (b - a).cross(c - a);
+                let normal = transform_normal_gl(
+                    model_cols,
+                    V3 {
+                        x: local_normal.x,
+                        y: local_normal.y,
+                        z: local_normal.z,
+                    },
+                );
+                let color = collision_shaded_color(color, normal);
+                batch.push_triangle(a, b, c, color);
+            }
+        });
+        gl::Disable(gl::POLYGON_OFFSET_FILL);
+    }
+    if show_face_selection
+        && let Some(hf) = hovered_face
+        && selected_face != Some(hf)
+        && !selected_faces.contains(&hf)
+        && let Some(face) = mesh.faces.get(hf)
+        && let Some((a, b, c)) = collision_face_points(mesh, face)
+    {
+        unsafe {
+            gl::Enable(gl::DEPTH_TEST);
+            gl::Disable(gl::TEXTURE_2D);
+            gl::Disable(gl::LIGHTING);
+            gl::Disable(gl::CULL_FACE);
+            gl::Enable(gl::BLEND);
+            gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
+            gl::DepthMask(gl::FALSE);
+            gl::Color4f(0.35, 0.92, 1.0, 0.22);
+            gl::Begin(gl::TRIANGLES);
             gl::Vertex3f(a.x, a.y, a.z);
             gl::Vertex3f(b.x, b.y, b.z);
             gl::Vertex3f(c.x, c.y, c.z);
+            gl::End();
+            gl::DepthMask(gl::TRUE);
+            gl::LineWidth(2.0);
+            gl::Color4f(0.35, 0.95, 1.0, 0.9);
+            gl::Begin(gl::LINES);
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                gl::Vertex3f(p.x, p.y, p.z);
+                gl::Vertex3f(q.x, q.y, q.z);
+            }
+            gl::End();
+            gl::Disable(gl::BLEND);
+            gl::Enable(gl::CULL_FACE);
         }
-        gl::End();
     }
     draw_collision_mesh_edges(mesh);
     if show_edit_vertices {
@@ -3237,23 +3621,20 @@ pub(crate) fn draw_collision_mesh_with_options(
         draw_col_vertex_incident_edges(mesh, active_vertex, selected_vertices);
     }
     if !selected_edges.is_empty() {
+        let color = [1.0, 0.62, 0.14, 1.0];
         unsafe {
             gl::Enable(gl::DEPTH_TEST);
             gl::Disable(gl::TEXTURE_2D);
             gl::Disable(gl::LIGHTING);
             gl::LineWidth(4.0);
-            gl::Color4f(1.0, 0.62, 0.14, 1.0);
-            gl::Begin(gl::LINES);
-            for (a, b) in selected_edges {
-                let (Some(a), Some(b)) = (mesh.vertices.get(*a), mesh.vertices.get(*b)) else {
-                    continue;
-                };
-                let a = to_mq(*a);
-                let b = to_mq(*b);
-                gl::Vertex3f(a.x, a.y, a.z);
-                gl::Vertex3f(b.x, b.y, b.z);
-            }
-            gl::End();
+            draw_dynamic_batch(gl::LINES, |batch| {
+                for (a, b) in selected_edges {
+                    let (Some(a), Some(b)) = (mesh.vertices.get(*a), mesh.vertices.get(*b)) else {
+                        continue;
+                    };
+                    batch.push_line(to_mq(*a), to_mq(*b), color);
+                }
+            });
         }
     }
     if draw_vertex_cloud {
@@ -3529,6 +3910,8 @@ fn draw_editing_dff_preview(
         } else {
             gl::Enable(gl::CULL_FACE);
         }
+        gl::Enable(gl::POLYGON_OFFSET_FILL);
+        gl::PolygonOffset(1.0, 1.0);
         gl::Begin(gl::TRIANGLES);
         for tri in &raw.triangles {
             let indices = [tri.a as usize, tri.b as usize, tri.c as usize];
@@ -3575,9 +3958,12 @@ fn draw_editing_dff_preview(
             }
         }
         gl::End();
+        gl::Disable(gl::POLYGON_OFFSET_FILL);
         if show_material_selection_outline {
-            gl::LineWidth(2.0);
-            gl::Color4f(1.0, 0.92, 0.20, 1.0);
+            gl::Enable(gl::BLEND);
+            gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
+            gl::LineWidth(1.5);
+            gl::Color4f(1.0, 0.90, 0.22, 0.50);
             gl::Begin(gl::LINES);
             for tri in raw
                 .triangles
@@ -3597,12 +3983,40 @@ fn draw_editing_dff_preview(
                 }
             }
             gl::End();
+            gl::Disable(gl::BLEND);
         }
         gl::Enable(gl::CULL_FACE);
     }
 }
 
 fn draw_raw_mesh_edges(raw: &RawMesh, alpha: f32) {
+    // Two-pass dark halo + bright core so edges stay crisp over white/beige
+    // surfaces (dark outer stroke), mid-tones, and dark shadows (bright core).
+    let mut visited = HashSet::with_capacity(raw.triangles.len().saturating_mul(2));
+    let mut edges = Vec::with_capacity(raw.triangles.len().saturating_mul(2));
+    for tri in &raw.triangles {
+        let indices = [tri.a as usize, tri.b as usize, tri.c as usize];
+        if indices.iter().any(|idx| *idx >= raw.vertices.len()) {
+            continue;
+        }
+        for (a, b) in [
+            (indices[0], indices[1]),
+            (indices[1], indices[2]),
+            (indices[2], indices[0]),
+        ] {
+            let key = if a <= b { (a, b) } else { (b, a) };
+            if visited.insert(key) {
+                edges.push((to_mq(raw.vertices[a]), to_mq(raw.vertices[b])));
+            }
+        }
+    }
+    if edges.is_empty() {
+        return;
+    }
+    let dark_alpha = (alpha * 1.35).clamp(0.0, 0.88);
+    let light_alpha = (alpha * 0.92).clamp(0.0, 0.65);
+    let dark = [0.03, 0.04, 0.06, dark_alpha];
+    let light = [0.92, 0.96, 1.0, light_alpha];
     unsafe {
         gl::Enable(gl::DEPTH_TEST);
         gl::Disable(gl::TEXTURE_2D);
@@ -3610,26 +4024,18 @@ fn draw_raw_mesh_edges(raw: &RawMesh, alpha: f32) {
         gl::Disable(gl::CULL_FACE);
         gl::Enable(gl::BLEND);
         gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
+        gl::LineWidth(if alpha >= 0.55 { 2.5 } else { 2.0 });
+        draw_dynamic_batch(gl::LINES, |batch| {
+            for &(p, q) in &edges {
+                batch.push_line(p, q, dark);
+            }
+        });
         gl::LineWidth(1.0);
-        gl::Color4f(0.02, 0.03, 0.04, alpha);
-        gl::Begin(gl::LINES);
-        for tri in &raw.triangles {
-            let indices = [tri.a as usize, tri.b as usize, tri.c as usize];
-            if indices.iter().any(|idx| *idx >= raw.vertices.len()) {
-                continue;
+        draw_dynamic_batch(gl::LINES, |batch| {
+            for &(p, q) in &edges {
+                batch.push_line(p, q, light);
             }
-            for (a, b) in [
-                (indices[0], indices[1]),
-                (indices[1], indices[2]),
-                (indices[2], indices[0]),
-            ] {
-                let p = raw.vertices[a];
-                let q = raw.vertices[b];
-                gl::Vertex3f(p.x, p.y, p.z);
-                gl::Vertex3f(q.x, q.y, q.z);
-            }
-        }
-        gl::End();
+        });
         gl::Disable(gl::BLEND);
         gl::Enable(gl::CULL_FACE);
     }
@@ -3640,19 +4046,18 @@ fn draw_dff_sharp_edge_overlay(raw: &RawMesh) {
     if sharp_edges.is_empty() {
         return;
     }
+    let color = [1.0, 0.18, 0.72, 1.0];
     unsafe {
         gl::Enable(gl::DEPTH_TEST);
         gl::Disable(gl::TEXTURE_2D);
         gl::Disable(gl::LIGHTING);
         gl::Disable(gl::CULL_FACE);
         gl::LineWidth(3.0);
-        gl::Color4f(1.0, 0.18, 0.72, 1.0);
-        gl::Begin(gl::LINES);
-        for (a, b) in sharp_edges {
-            gl::Vertex3f(a.x, a.y, a.z);
-            gl::Vertex3f(b.x, b.y, b.z);
-        }
-        gl::End();
+        draw_dynamic_batch(gl::LINES, |batch| {
+            for (a, b) in sharp_edges {
+                batch.push_line(to_mq(a), to_mq(b), color);
+            }
+        });
         gl::Enable(gl::CULL_FACE);
     }
 }
@@ -3720,6 +4125,7 @@ fn draw_dff_face_vertex_overlay(
     selected_edges: &BTreeSet<(usize, usize)>,
     selected_vertex: Option<usize>,
     selected_vertices: &BTreeSet<usize>,
+    hovered_face: Option<usize>,
     hovered_vertex: Option<usize>,
     hovered_edge: Option<(usize, usize)>,
     camera_pos: Vec3,
@@ -3748,10 +4154,29 @@ fn draw_dff_face_vertex_overlay(
         }
         if show_faces && !faces.is_empty() {
             gl::Enable(gl::DEPTH_TEST);
-            gl::LineWidth(4.0);
-            gl::Color4f(0.2, 0.9, 1.0, 1.0);
+            gl::Enable(gl::BLEND);
+            gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
+            gl::DepthMask(gl::FALSE);
+            gl::Color4f(0.16, 0.72, 1.0, 0.30);
+            gl::Begin(gl::TRIANGLES);
+            for &face_idx in &faces {
+                let Some(tri) = raw.triangles.get(face_idx) else {
+                    continue;
+                };
+                let indices = [tri.a as usize, tri.b as usize, tri.c as usize];
+                if indices.iter().all(|idx| *idx < raw.vertices.len()) {
+                    for idx in indices {
+                        let p = raw.vertices[idx];
+                        gl::Vertex3f(p.x, p.y, p.z);
+                    }
+                }
+            }
+            gl::End();
+            gl::DepthMask(gl::TRUE);
+            gl::LineWidth(2.5);
+            gl::Color4f(0.24, 0.94, 1.0, 0.96);
             gl::Begin(gl::LINES);
-            for face_idx in faces {
+            for &face_idx in &faces {
                 let Some(tri) = raw.triangles.get(face_idx) else {
                     continue;
                 };
@@ -3770,10 +4195,47 @@ fn draw_dff_face_vertex_overlay(
                 }
             }
             gl::End();
+            gl::Disable(gl::BLEND);
+        }
+        if show_faces
+            && let Some(hf) = hovered_face
+            && !faces.contains(&hf)
+            && let Some(tri) = raw.triangles.get(hf)
+        {
+            let indices = [tri.a as usize, tri.b as usize, tri.c as usize];
+            if indices.iter().all(|idx| *idx < raw.vertices.len()) {
+                gl::Enable(gl::DEPTH_TEST);
+                gl::Enable(gl::BLEND);
+                gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
+                gl::DepthMask(gl::FALSE);
+                gl::Color4f(0.45, 0.95, 1.0, 0.16);
+                gl::Begin(gl::TRIANGLES);
+                for idx in indices {
+                    let p = raw.vertices[idx];
+                    gl::Vertex3f(p.x, p.y, p.z);
+                }
+                gl::End();
+                gl::DepthMask(gl::TRUE);
+                gl::LineWidth(2.0);
+                gl::Color4f(0.45, 0.95, 1.0, 0.85);
+                gl::Begin(gl::LINES);
+                for (a, b) in [
+                    (indices[0], indices[1]),
+                    (indices[1], indices[2]),
+                    (indices[2], indices[0]),
+                ] {
+                    let p = raw.vertices[a];
+                    let q = raw.vertices[b];
+                    gl::Vertex3f(p.x, p.y, p.z);
+                    gl::Vertex3f(q.x, q.y, q.z);
+                }
+                gl::End();
+                gl::Disable(gl::BLEND);
+            }
         }
         if !selected_edges.is_empty() {
             gl::Enable(gl::DEPTH_TEST);
-            gl::LineWidth(4.0);
+            gl::LineWidth(3.5);
             gl::Color4f(1.0, 0.62, 0.14, 1.0);
             gl::Begin(gl::LINES);
             for (a, b) in selected_edges {
@@ -3790,7 +4252,7 @@ fn draw_dff_face_vertex_overlay(
             && let (Some(a), Some(b)) = (raw.vertices.get(a), raw.vertices.get(b))
         {
             gl::Enable(gl::DEPTH_TEST);
-            gl::LineWidth(5.0);
+            gl::LineWidth(4.5);
             gl::Color4f(0.15, 0.95, 1.0, 0.95);
             gl::Begin(gl::LINES);
             gl::Vertex3f(a.x, a.y, a.z);
@@ -3801,7 +4263,7 @@ fn draw_dff_face_vertex_overlay(
             if let Some(vertex_idx) = selected_vertex {
                 if let Some(p) = raw.vertices.get(vertex_idx) {
                     gl::Enable(gl::DEPTH_TEST);
-                    gl::PointSize(4.0);
+                    gl::PointSize(5.0);
                     gl::Color4f(1.0, 1.0, 1.0, 1.0);
                     gl::Begin(gl::POINTS);
                     gl::Vertex3f(p.x, p.y, p.z);
@@ -3810,18 +4272,18 @@ fn draw_dff_face_vertex_overlay(
             }
             if !selected_vertices.is_empty() {
                 gl::Enable(gl::DEPTH_TEST);
-                gl::PointSize(6.0);
+                gl::PointSize(7.5);
                 gl::Begin(gl::POINTS);
                 for vertex_idx in selected_vertices {
                     if let Some(p) = raw.vertices.get(*vertex_idx) {
                         let point = to_mq(*p);
-                        let alpha = vertex_marker_alpha(camera_pos, point).max(0.72);
+                        let alpha = vertex_marker_alpha(camera_pos, point).max(0.85);
                         gl::Color4f(1.0, 0.18, 0.92, alpha);
                         gl::Vertex3f(p.x, p.y, p.z);
                     }
                 }
                 gl::End();
-                gl::PointSize(3.0);
+                gl::PointSize(3.5);
                 gl::Begin(gl::POINTS);
                 for vertex_idx in selected_vertices {
                     if let Some(p) = raw.vertices.get(*vertex_idx) {
@@ -3835,8 +4297,8 @@ fn draw_dff_face_vertex_overlay(
                 if selected_vertex != Some(vertex_idx) {
                     if let Some(p) = raw.vertices.get(vertex_idx) {
                         gl::Enable(gl::DEPTH_TEST);
-                        gl::PointSize(6.0);
-                        let alpha = vertex_marker_alpha(camera_pos, to_mq(*p)).max(0.55);
+                        gl::PointSize(7.0);
+                        let alpha = vertex_marker_alpha(camera_pos, to_mq(*p)).max(0.75);
                         gl::Color4f(0.15, 0.95, 1.0, alpha);
                         gl::Begin(gl::POINTS);
                         gl::Vertex3f(p.x, p.y, p.z);
@@ -3861,6 +4323,7 @@ fn draw_dff_normal_overlay(raw: &RawMesh) {
     // Keep the diagnostic usable on unusually dense assets without turning a
     // viewport toggle into millions of immediate-mode line vertices.
     let stride = raw.vertices.len().div_ceil(20_000).max(1);
+    let color = [0.18, 0.95, 0.82, 0.92];
     unsafe {
         gl::PushAttrib(gl::ENABLE_BIT | gl::LINE_BIT | gl::CURRENT_BIT);
         gl::Enable(gl::DEPTH_TEST);
@@ -3868,19 +4331,16 @@ fn draw_dff_normal_overlay(raw: &RawMesh) {
         gl::Disable(gl::LIGHTING);
         gl::Disable(gl::CULL_FACE);
         gl::LineWidth(1.5);
-        gl::Color4f(0.18, 0.95, 0.82, 0.92);
-        gl::Begin(gl::LINES);
-        for index in (0..raw.vertices.len()).step_by(stride) {
-            let position = to_mq(raw.vertices[index]);
-            let normal = to_mq(raw.normals[index]).normalize_or_zero();
-            if normal.length_squared() <= 0.0001 {
-                continue;
+        draw_dynamic_batch(gl::LINES, |batch| {
+            for index in (0..raw.vertices.len()).step_by(stride) {
+                let position = to_mq(raw.vertices[index]);
+                let normal = to_mq(raw.normals[index]).normalize_or_zero();
+                if normal.length_squared() <= 0.0001 {
+                    continue;
+                }
+                batch.push_line(position, position + normal * length, color);
             }
-            let end = position + normal * length;
-            gl::Vertex3f(position.x, position.y, position.z);
-            gl::Vertex3f(end.x, end.y, end.z);
-        }
-        gl::End();
+        });
         gl::PopAttrib();
     }
 }
@@ -4273,6 +4733,7 @@ fn draw_breakable_fracture_preview(
 }
 
 fn draw_render_mesh_edges(mesh: &RenderMesh, alpha: f32) {
+    let color = [0.02, 0.03, 0.04, alpha];
     unsafe {
         gl::Enable(gl::DEPTH_TEST);
         gl::Disable(gl::TEXTURE_2D);
@@ -4281,19 +4742,15 @@ fn draw_render_mesh_edges(mesh: &RenderMesh, alpha: f32) {
         gl::Enable(gl::BLEND);
         gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
         gl::LineWidth(1.0);
-        gl::Color4f(0.02, 0.03, 0.04, alpha);
-        gl::Begin(gl::LINES);
-        for part in &mesh.parts {
-            for tri in part.cpu_vertices.chunks_exact(3) {
-                for (a, b) in [(0, 1), (1, 2), (2, 0)] {
-                    let p = tri[a].pos;
-                    let q = tri[b].pos;
-                    gl::Vertex3f(p.x, p.y, p.z);
-                    gl::Vertex3f(q.x, q.y, q.z);
+        draw_dynamic_batch(gl::LINES, |batch| {
+            for part in &mesh.parts {
+                for tri in part.cpu_vertices.chunks_exact(3) {
+                    for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                        batch.push_line(to_mq(tri[a].pos), to_mq(tri[b].pos), color);
+                    }
                 }
             }
-        }
-        gl::End();
+        });
         gl::Disable(gl::BLEND);
         gl::Enable(gl::CULL_FACE);
     }
@@ -5039,9 +5496,25 @@ fn draw_dff_pointlight_preview(
     if program == 0 {
         return;
     }
-    let uniforms = dff_pointlight_uniforms(program);
+    let uniforms = {
+        thread_local! {
+            static CACHED_UNIFORMS: std::cell::RefCell<Option<(u32, DffPointlightUniforms)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        CACHED_UNIFORMS.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some((cached_program, cached)) = *slot
+                && cached_program == program
+            {
+                return cached;
+            }
+            let queried = dff_pointlight_uniforms(program);
+            *slot = Some((program, queried));
+            queried
+        })
+    };
     unsafe {
-        gl::PushAttrib(gl::ALL_ATTRIB_BITS);
+        mark_world_shader_unbound();
         gl::UseProgram(program);
         gl::Enable(gl::DEPTH_TEST);
         // Re-shade the visible surface. Exact equality is unreliable when the
@@ -5094,7 +5567,12 @@ fn draw_dff_pointlight_preview(
         gl::UseProgram(0);
         gl::BindTexture(gl::TEXTURE_2D, 0);
         gl::BindBuffer(gl::ARRAY_BUFFER, 0);
-        gl::PopAttrib();
+        gl::Disable(gl::POLYGON_OFFSET_FILL);
+        gl::PolygonOffset(0.0, 0.0);
+        gl::DepthMask(gl::TRUE);
+        gl::Disable(gl::BLEND);
+        gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
+        gl::Enable(gl::ALPHA_TEST);
     }
 }
 
@@ -5445,9 +5923,10 @@ fn draw_dff_road_sign_effect(effect: &Dff2dEffect, selected: bool) {
     };
     let texture_id = font.atlas.raw_miniquad_id();
     let raw_texture = {
-        let internal = unsafe { get_internal_gl() };
-        let raw = unsafe { internal.quad_context.texture_raw_id(texture_id) };
-        drop(internal);
+        let raw = {
+            let internal = unsafe { get_internal_gl() };
+            unsafe { internal.quad_context.texture_raw_id(texture_id) }
+        };
         let macroquad::miniquad::RawId::OpenGl(id) = raw;
         id
     };
@@ -6029,6 +6508,8 @@ fn draw_editing_render_mesh_preview(
                 .min()
                 .unwrap_or(usize::MAX)
         });
+        gl::Enable(gl::POLYGON_OFFSET_FILL);
+        gl::PolygonOffset(1.0, 1.0);
         for index in sequence {
             let part = &mesh.parts[index];
             // Depth writes stay on for alpha too. That is precisely the
@@ -6077,6 +6558,7 @@ fn draw_editing_render_mesh_preview(
                 .and_then(sample_uv_animation_transform);
             draw_editing_part_dynamic(part, matrix, ambient_lift);
         }
+        gl::Disable(gl::POLYGON_OFFSET_FILL);
         gl::Disable(gl::BLEND);
         gl::Enable(gl::ALPHA_TEST);
         gl::DepthMask(gl::TRUE);
@@ -6084,8 +6566,10 @@ fn draw_editing_render_mesh_preview(
         gl::Disable(gl::LIGHTING);
         gl::Disable(gl::CULL_FACE);
         if show_material_selection_outline {
-            gl::LineWidth(2.0);
-            gl::Color4f(1.0, 0.92, 0.20, 1.0);
+            gl::Enable(gl::BLEND);
+            gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
+            gl::LineWidth(1.5);
+            gl::Color4f(1.0, 0.90, 0.22, 0.50);
             gl::Begin(gl::LINES);
             for part in mesh
                 .parts
@@ -6102,7 +6586,10 @@ fn draw_editing_render_mesh_preview(
                 }
             }
             gl::End();
+            gl::Disable(gl::BLEND);
         }
+        unbind_world_shader();
+        unbind_world_vao();
         gl::Enable(gl::CULL_FACE);
         gl::LightModeli(gl::LIGHT_MODEL_TWO_SIDE, gl::FALSE as i32);
     }
@@ -6356,12 +6843,20 @@ pub(crate) fn draw_editing_preview(app: &mut AppState, _viewport: Rect) -> bool 
             };
             let mesh_outline_alpha = if dff.uv_editor.open {
                 if dff.uv_editor.show_material_outlines {
-                    0.14
+                    0.22
                 } else {
                     0.0
                 }
-            } else {
+            } else if dff.select_mode == EditingSelectMode::Edge {
                 0.62
+            } else {
+                0.44
+            };
+            let show_material_outline = if dff.uv_editor.open {
+                dff.uv_editor.show_material_selection_outlines
+            } else {
+                dff.panel_tab == DffSection::Materials.tab()
+                    && !dff.panel_collapsed[DffSection::Materials as usize]
             };
             // In a scene-launched multi-model workspace, inactive models are
             // contextual geometry. Their RawMesh coordinates were converted
@@ -6416,6 +6911,7 @@ pub(crate) fn draw_editing_preview(app: &mut AppState, _viewport: Rect) -> bool 
                         &model.selected_vertices,
                         None,
                         None,
+                        None,
                         app.camera.pos,
                         dff.select_mode == EditingSelectMode::Vertex,
                         dff.select_mode == EditingSelectMode::Face,
@@ -6444,11 +6940,8 @@ pub(crate) fn draw_editing_preview(app: &mut AppState, _viewport: Rect) -> bool 
                     dff.txd_context.as_deref(),
                     app.collision_generation_fallback_material,
                     active_double_sided,
-                    !dff.uv_editor.open || dff.uv_editor.show_material_selection_outlines,
+                    show_material_outline,
                 );
-                if mesh_outline_alpha > 0.0 {
-                    draw_render_mesh_edges(mesh, mesh_outline_alpha);
-                }
             } else {
                 draw_editing_dff_preview(
                     &dff.raw,
@@ -6459,10 +6952,12 @@ pub(crate) fn draw_editing_preview(app: &mut AppState, _viewport: Rect) -> bool 
                     dff.txd_context.as_deref(),
                     app.collision_generation_fallback_material,
                     active_double_sided,
-                    !dff.uv_editor.open || dff.uv_editor.show_material_selection_outlines,
+                    show_material_outline,
                 );
             }
-            if !dff.panel_collapsed[DffSection::Fractures as usize] {
+            if dff.panel_tab == DffSection::Fractures.tab()
+                && !dff.panel_collapsed[DffSection::Fractures as usize]
+            {
                 draw_dff_fracture_zone_overlay(&dff.raw, dff.selected_breakable_group);
             }
             draw_dff_face_vertex_overlay(
@@ -6472,12 +6967,13 @@ pub(crate) fn draw_editing_preview(app: &mut AppState, _viewport: Rect) -> bool 
                 &dff.selected_edges,
                 overlay_active_vertex,
                 overlay_vertices,
+                dff.hovered_face,
                 dff.hovered_vertex,
                 dff.hovered_edge,
                 app.camera.pos,
                 show_edit_vertices,
                 show_face_selection,
-                dff.select_mode == EditingSelectMode::Edge || dff.show_normals,
+                dff.show_normals,
                 mesh_outline_alpha,
             );
             if dff.show_normals {
@@ -6736,7 +7232,8 @@ pub(crate) unsafe fn apply_sa_timecyc_color_filter(
         let height = viewport.h.max(1.0) as i32;
         let source_x = viewport.x as i32;
         let source_y = (screen_height() - viewport.y - viewport.h) as i32;
-        if app.postfx_preview_texture == 0 {
+        let created_texture = app.postfx_preview_texture == 0;
+        if created_texture {
             gl::GenTextures(1, &mut app.postfx_preview_texture);
         }
         if app.postfx_preview_texture == 0 {
@@ -6752,10 +7249,12 @@ pub(crate) unsafe fn apply_sa_timecyc_color_filter(
                 | gl::TEXTURE_BIT,
         );
         gl::BindTexture(gl::TEXTURE_2D, app.postfx_preview_texture);
-        gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::NEAREST as i32);
-        gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::NEAREST as i32);
-        gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
-        gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
+        if created_texture {
+            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::NEAREST as i32);
+            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::NEAREST as i32);
+            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
+            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
+        }
         if app.postfx_preview_size != (width, height) {
             gl::TexImage2D(
                 gl::TEXTURE_2D,
@@ -6846,9 +7345,10 @@ pub(crate) fn draw_scene(app: &mut AppState, viewport: Rect) {
     app.last_drawn_placements = 0;
     app.last_drawn_parts = 0;
     app.last_drawn_vertices = 0;
-    let mut internal = unsafe { get_internal_gl() };
-    internal.flush();
-    drop(internal);
+    {
+        let mut internal = unsafe { get_internal_gl() };
+        internal.flush();
+    }
 
     let view_x = viewport.x as i32;
     let view_y = (screen_height() - viewport.y - viewport.h) as i32;
@@ -6915,6 +7415,7 @@ pub(crate) fn draw_scene(app: &mut AppState, viewport: Rect) {
         gl::ColorMaterial(gl::FRONT_AND_BACK, gl::AMBIENT_AND_DIFFUSE);
         if app.fog_strength <= 0.001 {
             gl::Disable(gl::FOG);
+            set_world_shader_fog(WorldFogParams::default());
         } else {
             let fog_scale = (1.0 / app.fog_strength).clamp(0.25, 6.0);
             let base_start = timecyc_sample
@@ -6933,6 +7434,12 @@ pub(crate) fn draw_scene(app: &mut AppState, viewport: Rect) {
             gl::Fogfv(gl::FOG_COLOR, fog_rgba.as_ptr());
             gl::Fogf(gl::FOG_START, fog_start);
             gl::Fogf(gl::FOG_END, fog_end);
+            set_world_shader_fog(WorldFogParams {
+                enabled: true,
+                start: fog_start,
+                end: fog_end,
+                color: [fog_color.x, fog_color.y, fog_color.z],
+            });
         }
         // Single-sided lighting: with culling on, back faces are gone, so the
         // two-sided lighting pass is wasted work.
@@ -7060,6 +7567,7 @@ pub(crate) fn draw_scene(app: &mut AppState, viewport: Rect) {
         unsafe {
             gl::Disable(gl::FOG);
         }
+        set_world_shader_fog(WorldFogParams::default());
         if ((app.options.fast_vbo && !part_budgeted) || has_material_previews())
             && !app.world_cells.is_empty()
         {
@@ -7172,6 +7680,10 @@ pub(crate) fn draw_scene(app: &mut AppState, viewport: Rect) {
         app.last_drawn_placements += dp;
         app.last_drawn_parts += dpa;
         app.last_drawn_vertices += dv;
+        let (ddp, ddpa, ddv) = draw_dragged_element_placements_view_mode(app);
+        app.last_drawn_placements += ddp;
+        app.last_drawn_parts += ddpa;
+        app.last_drawn_vertices += ddv;
         draw_global_transform_bounds(app);
         draw_editor_outlines(app);
         reset_gl_for_ui();
@@ -7238,6 +7750,10 @@ pub(crate) fn draw_scene(app: &mut AppState, viewport: Rect) {
             app.last_drawn_placements += local_dp;
             app.last_drawn_parts += local_dpa;
             app.last_drawn_vertices += local_dv;
+            let (drag_dp, drag_dpa, drag_dv) = draw_dragged_element_placements(app);
+            app.last_drawn_placements += drag_dp;
+            app.last_drawn_parts += drag_dpa;
+            app.last_drawn_vertices += drag_dv;
             let visible_2dfx = collect_placement_2dfx_effects(app, &frustum, lod_near, lod_far);
             draw_simulation_objects(app, &frustum);
             draw_dff_pointlight_preview(
@@ -7307,6 +7823,10 @@ pub(crate) fn draw_scene(app: &mut AppState, viewport: Rect) {
     app.last_drawn_placements += local_dp;
     app.last_drawn_parts += local_dpa;
     app.last_drawn_vertices += local_dv;
+    let (drag_dp, drag_dpa, drag_dv) = draw_dragged_element_placements(app);
+    app.last_drawn_placements += drag_dp;
+    app.last_drawn_parts += drag_dpa;
+    app.last_drawn_vertices += drag_dv;
 
     let visible_2dfx = collect_placement_2dfx_effects(app, &frustum, lod_near, lod_far);
     draw_simulation_objects(app, &frustum);
@@ -7336,7 +7856,7 @@ pub(crate) fn draw_scene(app: &mut AppState, viewport: Rect) {
     reset_gl_for_ui();
 }
 
-fn camera_near_clip_for_tab(tab: AppTab) -> f32 {
+pub(crate) fn camera_near_clip_for_tab(tab: AppTab) -> f32 {
     match tab {
         // These viewports inspect individual assets at close range, so their
         // near plane must stay well inside small model details.

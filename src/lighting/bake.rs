@@ -1487,6 +1487,7 @@ fn build_bake_light_index(lights: &[EditorLight]) -> BakeLightIndex {
     index
 }
 
+#[cfg(test)]
 fn light_index_node_contains(node: &BakeLightIndexNode, point: Vec3) -> bool {
     point.x >= node.min.x
         && point.x <= node.max.x
@@ -1496,6 +1497,7 @@ fn light_index_node_contains(node: &BakeLightIndexNode, point: Vec3) -> bool {
         && point.z <= node.max.z
 }
 
+#[cfg(test)]
 fn visit_bake_light_candidates(
     index: &BakeLightIndex,
     lights: &[EditorLight],

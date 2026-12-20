@@ -360,27 +360,33 @@ pub(crate) fn asset_browser_rect(app: &AppState) -> Rect {
 
 pub(crate) fn asset_browser_search_rect(app: &AppState) -> Rect {
     let rect = asset_browser_rect(app);
-    Rect::new(rect.x + 12.0, rect.y + 44.0, 220.0, 30.0)
+    let compact_w = ((rect.w - 640.0).min(0.0)).abs();
+    let search_w = (220.0 - compact_w * 0.6).clamp(110.0, 220.0);
+    Rect::new(rect.x + 12.0, rect.y + 44.0, search_w, 30.0)
 }
 
 pub(crate) fn asset_browser_show_sa_rect(app: &AppState) -> Rect {
-    let rect = asset_browser_rect(app);
-    Rect::new(rect.x + 244.0, rect.y + 44.0, 92.0, 30.0)
+    let search = asset_browser_search_rect(app);
+    Rect::new(search.x + search.w + 8.0, search.y, 92.0, 30.0)
 }
 
 pub(crate) fn asset_browser_sort_rect(app: &AppState) -> Rect {
-    let rect = asset_browser_rect(app);
-    Rect::new(rect.x + 344.0, rect.y + 44.0, 104.0, 30.0)
+    let show_sa = asset_browser_show_sa_rect(app);
+    Rect::new(show_sa.x + show_sa.w + 8.0, show_sa.y, 104.0, 30.0)
 }
 
 pub(crate) fn asset_browser_lod_filter_rect(app: &AppState) -> Rect {
-    let rect = asset_browser_rect(app);
-    Rect::new(rect.x + 456.0, rect.y + 44.0, 92.0, 30.0)
+    let sort = asset_browser_sort_rect(app);
+    Rect::new(sort.x + sort.w + 8.0, sort.y, 92.0, 30.0)
 }
 
 pub(crate) fn asset_browser_category_rect(app: &AppState) -> Rect {
     let rect = asset_browser_rect(app);
-    Rect::new(rect.x + 556.0, rect.y + 44.0, 154.0, 30.0)
+    let lod = asset_browser_lod_filter_rect(app);
+    let x = lod.x + lod.w + 8.0;
+    let right_limit = asset_browser_grid_smaller_rect(app).x - 8.0;
+    let w = (right_limit - x).clamp(72.0, 154.0);
+    Rect::new(x, rect.y + 44.0, w, 30.0)
 }
 
 const ASSET_GRID_SCALE_MIN: f32 = 0.7;
@@ -1272,6 +1278,12 @@ pub(crate) fn set_asset_browser_cursor_from_mouse(app: &mut AppState, mouse_x: f
 
 pub(crate) fn update_asset_browser_text_input(app: &mut AppState) {
     if !app.asset_browser.search_active {
+        return;
+    }
+    if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::Enter) {
+        app.asset_browser.search_active = false;
+        app.asset_browser.selection_anchor = None;
+        drain_text_input();
         return;
     }
     app.asset_browser.cursor =

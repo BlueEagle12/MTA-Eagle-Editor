@@ -55,7 +55,7 @@ fn world_lod_txd_name(index: usize) -> String {
 
 #[derive(Clone)]
 enum LodMeshSource {
-    Raw(RawMesh),
+    Raw(Box<RawMesh>),
     Bytes(Arc<Vec<u8>>),
     Entry(ImgEntry),
 }
@@ -151,7 +151,7 @@ struct DecodedLodTexture {
 
 fn read_mesh_source(source: LodMeshSource) -> Result<RawMesh, String> {
     let raw = match source {
-        LodMeshSource::Raw(raw) => raw,
+        LodMeshSource::Raw(raw) => *raw,
         LodMeshSource::Bytes(bytes) => parse_dff_mesh(bytes.as_slice()),
         LodMeshSource::Entry(entry) => parse_dff_mesh(&read_img_entry(&entry)),
     };
@@ -3075,7 +3075,7 @@ pub(crate) fn request_editing_dff_lod(app: &mut AppState) {
         .and_then(|index| app.placements.get(index).map(|p| p.zone.clone()))
         .unwrap_or_default();
     let request = LodGenerationRequest {
-        mesh_source: LodMeshSource::Raw(dff.raw.clone()),
+        mesh_source: LodMeshSource::Raw(Box::new(dff.raw.clone())),
         txd_source,
         output_stem: lod_asset_stem(&source_name),
         attach_to_placement,
@@ -5043,7 +5043,7 @@ mod tests {
         fs::create_dir_all(&project_root).unwrap();
         let reserved_stems = Arc::new(BTreeSet::new());
         let request = |placement_index| LodGenerationRequest {
-            mesh_source: LodMeshSource::Raw(grid_mesh(5)),
+            mesh_source: LodMeshSource::Raw(Box::new(grid_mesh(5))),
             txd_source: None,
             output_stem: "lod_nbmiamiland048".to_string(),
             attach_to_placement: Some(placement_index),
@@ -5104,7 +5104,7 @@ mod tests {
         let reserved_stems = Arc::new(BTreeSet::new());
         let mut requests = (0..2_000usize)
             .map(|index| LodGenerationRequest {
-                mesh_source: LodMeshSource::Raw(grid_mesh(2)),
+                mesh_source: LodMeshSource::Raw(Box::new(grid_mesh(2))),
                 txd_source: None,
                 output_stem: "lod_repeated_model".to_string(),
                 attach_to_placement: Some(index),

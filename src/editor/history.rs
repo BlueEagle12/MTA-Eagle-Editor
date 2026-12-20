@@ -138,6 +138,7 @@ pub(crate) fn delete_render_cells(scene_cells: &[SceneCell], world_cells: &[Worl
         }
         for cell in world_cells {
             if cell.vbo != 0 {
+                evict_world_vbo_vaos(cell.vbo);
                 gl::DeleteBuffers(1, &cell.vbo);
             }
         }
@@ -340,6 +341,7 @@ pub(crate) fn rebuild_placement_2dfx_index(app: &mut AppState) {
     app.placement_2dfx_indices =
         build_placement_2dfx_indices(&app.placements, &app.definitions, &app.meshes);
     app.placement_2dfx_index_placement_count = app.placements.len();
+    invalidate_dynamic_placement_index();
 }
 
 fn placement_cell_rebuild_source(
@@ -385,6 +387,47 @@ fn placement_requires_cell_rebuild(old: &Placement, new: &Placement) -> bool {
 /// transform. Both the old and current origin keys are included so crossing a
 /// cell boundary removes the placement from its former cell and inserts it in
 /// its new one without disturbing unrelated GPU buffers.
+pub(crate) fn detach_dragged_elements_from_world_cells(
+    app: &mut AppState,
+    start_positions: &[(usize, V3)],
+) {
+    if start_positions.is_empty() {
+        return;
+    }
+    let mut dirty_keys = HashSet::with_capacity(start_positions.len());
+    let mut saved_hidden = Vec::with_capacity(start_positions.len());
+    for &(index, pos) in start_positions {
+        dirty_keys.insert(world_cell_key(pos));
+        if let Some(state) = app.element_states.get_mut(index) {
+            saved_hidden.push((index, state.hidden));
+            state.hidden = true;
+        }
+    }
+    rebuild_render_cells_for_keys(app, &dirty_keys);
+    for (index, was_hidden) in saved_hidden {
+        if let Some(state) = app.element_states.get_mut(index) {
+            state.hidden = was_hidden;
+        }
+    }
+}
+
+pub(crate) fn reattach_dragged_elements_to_world_cells(
+    app: &mut AppState,
+    start_positions: &[(usize, V3)],
+) {
+    if start_positions.is_empty() {
+        return;
+    }
+    let mut dirty_keys = HashSet::with_capacity(start_positions.len() * 2);
+    for &(index, old_pos) in start_positions {
+        dirty_keys.insert(world_cell_key(old_pos));
+        if let Some(current) = app.placements.get(index) {
+            dirty_keys.insert(world_cell_key(current.pos));
+        }
+    }
+    rebuild_render_cells_for_keys(app, &dirty_keys);
+}
+
 pub(crate) fn rebuild_render_cells_for_placement_transforms(
     app: &mut AppState,
     before: &PlacementTransformHistorySnapshot,
@@ -504,9 +547,11 @@ pub(crate) fn rebuild_render_cells_for_keys(
     });
     unsafe {
         for vbo in displaced_vbos {
+            evict_world_vbo_vaos(vbo);
             gl::DeleteBuffers(1, &vbo);
         }
     }
+    invalidate_dynamic_placement_index();
 
     app.world_cells.extend(replacement_world_cells);
     app.lod_world_cells.extend(replacement_lod_world_cells);
@@ -612,6 +657,9 @@ pub(crate) fn saved_content_snapshot(app: &AppState) -> SavedContentSnapshot {
         race_world_center_x: app.race.world_center_x,
         race_world_center_y: app.race.world_center_y,
         collisions: app.collisions.clone(),
+        eagle_zone_offsets: app.eagle_zone_offsets,
+        material_emitters: app.material_emitters.clone(),
+        shadow_casting: app.shadow_casting.clone(),
         editing_asset: app.editing.asset.clone(),
         editing_modified_entries: app.editing.modified_entries.clone(),
         editing_deleted_entries: app.editing.deleted_entries.clone(),
@@ -1267,6 +1315,9 @@ fn app_has_content_changes_from_snapshot(app: &AppState, snapshot: &SavedContent
         || (snapshot.race_world_center_x - app.race.world_center_x).abs() > f32::EPSILON
         || (snapshot.race_world_center_y - app.race.world_center_y).abs() > f32::EPSILON
         || snapshot.collisions != app.collisions
+        || snapshot.eagle_zone_offsets != app.eagle_zone_offsets
+        || snapshot.material_emitters != app.material_emitters
+        || snapshot.shadow_casting != app.shadow_casting
         || snapshot.editing_modified_entries != app.editing.modified_entries
         || snapshot.editing_deleted_entries != app.editing.deleted_entries
         || snapshot.editing_added_entries != app.editing.added_entries
@@ -1278,6 +1329,9 @@ pub(crate) fn has_unsaved_changes(app: &AppState) -> bool {
         return true;
     }
     if app.material_classes_dirty {
+        return true;
+    }
+    if app.material_emitters_dirty {
         return true;
     }
     if app.safe_collisions_dirty {
@@ -1458,11 +1512,17 @@ fn apply_water_history_snapshot(app: &mut AppState, snapshot: WaterHistorySnapsh
     invalidate_validation_cache(app);
 }
 
+fn clamp_restored_selection(selected: usize, len: usize) -> usize {
+    if selected == NO_SELECTION || len == 0 {
+        NO_SELECTION
+    } else {
+        selected.min(len - 1)
+    }
+}
+
 fn apply_cull_history_snapshot(app: &mut AppState, snapshot: CullHistorySnapshot) {
     app.cull_zones = snapshot.zones;
-    app.selected_cull = snapshot
-        .selected
-        .min(app.cull_zones.len().saturating_sub(1));
+    app.selected_cull = clamp_restored_selection(snapshot.selected, app.cull_zones.len());
     clamp_cull_scroll(app);
     app.cull_face_drag = None;
     app.cull_hovered_face = None;
@@ -1470,7 +1530,7 @@ fn apply_cull_history_snapshot(app: &mut AppState, snapshot: CullHistorySnapshot
 
 fn apply_light_history_snapshot(app: &mut AppState, snapshot: LightHistorySnapshot) {
     app.lights = snapshot.lights;
-    app.selected_light = snapshot.selected.min(app.lights.len().saturating_sub(1));
+    app.selected_light = clamp_restored_selection(snapshot.selected, app.lights.len());
     app.light_color_drag_before = None;
     app.light_temperature_drag_before = None;
     invalidate_validation_cache(app);
@@ -1478,9 +1538,8 @@ fn apply_light_history_snapshot(app: &mut AppState, snapshot: LightHistorySnapsh
 
 fn apply_race_history_snapshot(app: &mut AppState, snapshot: RaceHistorySnapshot) {
     app.race.tracks = snapshot.tracks;
-    app.race.selected_track = snapshot
-        .selected_track
-        .min(app.race.tracks.len().saturating_sub(1));
+    app.race.selected_track =
+        clamp_restored_selection(snapshot.selected_track, app.race.tracks.len());
     app.race.place_mode = snapshot.place_mode;
     app.race.selected_point = snapshot.selected_point;
     app.race.place_z = snapshot.place_z;
@@ -1511,9 +1570,7 @@ fn apply_world_history_snapshot(app: &mut AppState, snapshot: WorldHistorySnapsh
     app.definitions = snapshot.definitions;
     app.readonly_definition_ids = snapshot.readonly_definition_ids;
     app.element_states = snapshot.element_states;
-    app.selected = snapshot
-        .selected
-        .min(app.placements.len().saturating_sub(1));
+    app.selected = clamp_restored_selection(snapshot.selected, app.placements.len());
     app.selected_elements = snapshot.selected_elements;
     app.selected_element_order = snapshot.selected_element_order;
     app.selected_col_face = snapshot.selected_col_face;
@@ -1702,25 +1759,22 @@ fn apply_undo_state(app: &mut AppState, state: &UndoState) {
     }
 }
 
+const MAX_UNDO_HISTORY: usize = 64;
+
 pub(crate) fn commit_water_history(
     app: &mut AppState,
     label: impl Into<String>,
     before: WaterHistorySnapshot,
 ) {
     let after = water_history_snapshot(app);
-    if before == after {
-        return;
+    if before != after {
+        push_scoped_history(
+            app,
+            label,
+            UndoState::Water(before),
+            UndoState::Water(after),
+        );
     }
-    invalidate_validation_cache(app);
-    app.undo_stack.push(UndoEntry {
-        label: label.into(),
-        before: UndoState::Water(before),
-        after: UndoState::Water(after),
-    });
-    if app.undo_stack.len() > 64 {
-        app.undo_stack.remove(0);
-    }
-    app.redo_stack.clear();
 }
 
 pub(crate) fn commit_cull_history(
@@ -1746,7 +1800,7 @@ fn push_scoped_history(
         before,
         after,
     });
-    if app.undo_stack.len() > 64 {
+    if app.undo_stack.len() > MAX_UNDO_HISTORY {
         app.undo_stack.remove(0);
     }
     app.redo_stack.clear();
@@ -2129,7 +2183,9 @@ pub(crate) fn undo(app: &mut AppState) {
     let Some(entry) = app.undo_stack.pop() else {
         return;
     };
+    app.inspector_edit = None;
     apply_undo_state(app, &entry.before);
+    app.status_message = format!("Undid: {}", entry.label);
     app.redo_stack.push(entry);
 }
 
@@ -2137,7 +2193,9 @@ pub(crate) fn redo(app: &mut AppState) {
     let Some(entry) = app.redo_stack.pop() else {
         return;
     };
+    app.inspector_edit = None;
     apply_undo_state(app, &entry.after);
+    app.status_message = format!("Redid: {}", entry.label);
     app.undo_stack.push(entry);
 }
 

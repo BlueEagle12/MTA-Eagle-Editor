@@ -723,14 +723,16 @@ pub(crate) async fn ensure_gta_sa_dir_configured(font: &Font) -> bool {
         }
 
         draw_gta_sa_setup(font, &status, picker_rx.is_some());
+        let panel_w = 640.0_f32.min(screen_width() - 48.0);
+        let panel_x = (screen_width() - panel_w) * 0.5;
         let choose = Rect::new(
-            (screen_width() - 640.0_f32.min(screen_width() - 48.0)) * 0.5 + 32.0,
+            panel_x + 32.0,
             (screen_height() - 330.0) * 0.5 + 238.0,
             240.0,
             42.0,
         );
         let skip = Rect::new(
-            (screen_width() - 640.0_f32.min(screen_width() - 48.0)) * 0.5 + 368.0,
+            panel_x + panel_w - 272.0,
             (screen_height() - 330.0) * 0.5 + 238.0,
             240.0,
             42.0,

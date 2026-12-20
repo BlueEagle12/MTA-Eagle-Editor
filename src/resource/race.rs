@@ -239,16 +239,12 @@ pub(crate) struct RaceSettings {
 pub(crate) fn load_race_settings(root: &Path) -> Option<RaceSettings> {
     let path = race_tracks_xml_path(root);
     let text = fs::read_to_string(&path).ok()?;
-    let tag = Regex::new(r"<settings\b[^>]*/?>")
-        .ok()?
-        .find(&text)?
-        .as_str()
-        .to_string();
+    let (_, attrs) = parse_xml_tags(&text, &["settings"]).into_iter().next()?;
     Some(RaceSettings {
-        radar: attr_str(&tag, "radar").unwrap_or_default(),
-        world_size: attr_f32(&tag, "worldSize").unwrap_or(6000.0),
-        center_x: attr_f32(&tag, "centerX").unwrap_or(0.0),
-        center_y: attr_f32(&tag, "centerY").unwrap_or(0.0),
+        radar: attrs.get("radar").cloned().unwrap_or_default(),
+        world_size: map_attr_f32(&attrs, "worldSize").unwrap_or(6000.0),
+        center_x: map_attr_f32(&attrs, "centerX").unwrap_or(0.0),
+        center_y: map_attr_f32(&attrs, "centerY").unwrap_or(0.0),
     })
 }
 
@@ -309,7 +305,8 @@ pub(crate) fn patch_map_meta_for_tracks(root: &Path) -> Result<bool, String> {
     }
 
     if changed {
-        fs::write(&meta_path, &text).map_err(|e| format!("{}: {e}", meta_path.display()))?;
+        write_file_atomic(&meta_path, &text)
+            .map_err(|e| format!("{}: {e}", meta_path.display()))?;
     }
     Ok(changed)
 }
@@ -318,15 +315,22 @@ pub(crate) fn patch_map_meta_for_tracks(root: &Path) -> Result<bool, String> {
 // Loading (round-trip existing per-map tracks back into the editor)
 // ----------------------------------------------------------------------------
 
-fn attr_str(tag: &str, name: &str) -> Option<String> {
-    let re = Regex::new(&format!(r#"{}\s*=\s*"([^"]*)""#, regex::escape(name))).ok()?;
-    re.captures(tag)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
+fn xml_attrs(
+    tag: &quick_xml::events::BytesStart<'_>,
+    reader: &quick_xml::Reader<&[u8]>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for attr in tag.attributes().flatten() {
+        let key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+        if let Ok(val) = attr.decode_and_unescape_value(reader.decoder()) {
+            out.insert(key, val.into_owned());
+        }
+    }
+    out
 }
 
-fn attr_f32(tag: &str, name: &str) -> Option<f32> {
-    attr_str(tag, name).and_then(|value| {
+fn map_attr_f32(attrs: &BTreeMap<String, String>, name: &str) -> Option<f32> {
+    attrs.get(name).and_then(|value| {
         value
             .trim()
             .parse::<f32>()
@@ -335,70 +339,73 @@ fn attr_f32(tag: &str, name: &str) -> Option<f32> {
     })
 }
 
-fn parse_point(tag: &str) -> Option<V3> {
+fn map_point(attrs: &BTreeMap<String, String>) -> Option<V3> {
     Some(V3 {
-        x: attr_f32(tag, "x")?,
-        y: attr_f32(tag, "y")?,
-        z: attr_f32(tag, "z")?,
+        x: map_attr_f32(attrs, "x")?,
+        y: map_attr_f32(attrs, "y")?,
+        z: map_attr_f32(attrs, "z")?,
     })
 }
 
-fn parse_points_block(block: &str, tag: &str) -> Vec<V3> {
-    let re = Regex::new(&format!(r"<{}\b[^>]*/?>", tag)).unwrap();
-    re.find_iter(block)
-        .filter_map(|m| parse_point(m.as_str()))
-        .collect()
-}
-
-fn first_block<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{}", tag);
-    let close = format!("</{}>", tag);
-    let start = text.find(&open)?;
-    // Move to end of the opening tag.
-    let after_open = start + text[start..].find('>')? + 1;
-    let end = text[after_open..].find(&close)? + after_open;
-    Some(&text[after_open..end])
-}
-
-/// Parses one `<subtrack>...</subtrack>` block into a RaceSubtrack.
-fn parse_subtrack_block(block: &str, index: usize, track_id: &str) -> RaceSubtrack {
-    let open = Regex::new(r"<subtrack\b[^>]*>")
-        .unwrap()
-        .find(block)
-        .map(|m| m.as_str().to_string())
-        .unwrap_or_default();
-    let id = attr_str(&open, "id").unwrap_or_else(|| format!("sub{}", index + 1));
-    let name = attr_str(&open, "name").unwrap_or_else(|| id.clone());
-    let image = attr_str(&open, "image").unwrap_or_else(|| format!("tracks/{}.png", track_id));
-    let overlay_image = attr_str(&open, "overlayImage")
-        .unwrap_or_else(|| format!("tracks/{}_overlay.png", track_id));
-
-    let mut checkpoints = Vec::new();
-    if let Some(cp_block) = first_block(block, "checkpoints") {
-        let cp_re = Regex::new(r"<checkpoint\b[^>]*/?>").unwrap();
-        for m in cp_re.find_iter(cp_block) {
-            if let Some(pos) = parse_point(m.as_str()) {
-                let r = attr_f32(m.as_str(), "r").unwrap_or(8.0);
-                checkpoints.push(RaceCheckpoint { pos, r });
+#[cfg(test)]
+fn attr_f32(tag: &str, name: &str) -> Option<f32> {
+    let mut reader = quick_xml::Reader::from_str(tag);
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e)) => {
+                let attrs = xml_attrs(&e, &reader);
+                return map_attr_f32(&attrs, name);
             }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => return None,
+            _ => {}
         }
     }
-    let overlay = first_block(block, "overlay")
-        .map(|b| parse_points_block(b, "point"))
-        .unwrap_or_default();
-    let path_pts = first_block(block, "path")
-        .map(|b| parse_points_block(b, "point"))
-        .unwrap_or_default();
+}
 
-    RaceSubtrack {
-        id,
-        name,
-        image,
-        overlay_image,
-        checkpoints,
-        overlay,
-        path: path_pts,
+#[cfg(test)]
+fn parse_point(tag: &str) -> Option<V3> {
+    let mut reader = quick_xml::Reader::from_str(tag);
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e)) => {
+                let attrs = xml_attrs(&e, &reader);
+                return map_point(&attrs);
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => return None,
+            _ => {}
+        }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RacePointsSection {
+    None,
+    Checkpoints,
+    Overlay,
+    Path,
+}
+
+fn ensure_active_subtrack<'a>(
+    subtracks: &'a mut Vec<RaceSubtrack>,
+    active_subtrack: &mut Option<usize>,
+    track_id: &str,
+) -> &'a mut RaceSubtrack {
+    if let Some(idx) = *active_subtrack {
+        return &mut subtracks[idx];
+    }
+    let idx = subtracks.len();
+    let id = format!("sub{}", idx + 1);
+    subtracks.push(RaceSubtrack {
+        id: id.clone(),
+        name: id,
+        image: format!("tracks/{track_id}.png"),
+        overlay_image: format!("tracks/{track_id}_overlay.png"),
+        checkpoints: Vec::new(),
+        overlay: Vec::new(),
+        path: Vec::new(),
+    });
+    *active_subtrack = Some(idx);
+    &mut subtracks[idx]
 }
 
 pub(crate) fn load_race_tracks(root: &Path) -> Vec<RaceTrack> {
@@ -406,61 +413,230 @@ pub(crate) fn load_race_tracks(root: &Path) -> Vec<RaceTrack> {
     let Ok(text) = fs::read_to_string(&path) else {
         return Vec::new();
     };
-    let track_re = Regex::new(r"(?s)<track\b.*?</track>").unwrap();
-    let open_re = Regex::new(r"<track\b[^>]*>").unwrap();
-    let subtrack_re = Regex::new(r"(?s)<subtrack\b.*?</subtrack>").unwrap();
+    let mut reader = quick_xml::Reader::from_str(&text);
     let mut tracks = Vec::new();
-    for block in track_re.find_iter(&text) {
-        let block = block.as_str();
-        let open = open_re.find(block).map(|m| m.as_str()).unwrap_or("<track>");
-        let id = attr_str(open, "id").unwrap_or_else(|| format!("track{}", tracks.len() + 1));
-        let name = attr_str(open, "name").unwrap_or_else(|| id.clone());
-        let laps = attr_f32(open, "laps").unwrap_or(2.0) as i32;
-        let radius = attr_f32(open, "radius").unwrap_or(40.0);
 
-        let start = Regex::new(r"<start\b[^>]*/?>")
-            .unwrap()
-            .find(block)
-            .and_then(|m| parse_point(m.as_str()))
-            .unwrap_or_default();
-        let find = Regex::new(r"<find\b[^>]*/?>")
-            .unwrap()
-            .find(block)
-            .and_then(|m| parse_point(m.as_str()))
-            .unwrap_or(start);
+    struct PendingTrack {
+        id: String,
+        name: String,
+        laps: i32,
+        radius: f32,
+        start: V3,
+        find: Option<V3>,
+        subtracks: Vec<RaceSubtrack>,
+        active_subtrack: Option<usize>,
+        section: RacePointsSection,
+    }
 
-        // Parse every <subtrack> variant. Older files without full <subtrack>
-        // wrappers still work: parse_subtrack_block reads whatever checkpoints/
-        // overlay/path it can find in the block.
-        let mut subtracks: Vec<RaceSubtrack> = subtrack_re
-            .find_iter(block)
-            .enumerate()
-            .map(|(si, m)| parse_subtrack_block(m.as_str(), si, &id))
-            .collect();
-        if subtracks.is_empty() {
-            // No <subtrack> element at all — treat the track body as a single
-            // implicit subtrack so legacy data round-trips.
-            subtracks.push(parse_subtrack_block(block, 0, &id));
+    let mut current: Option<PendingTrack> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(e)) => {
+                let name_bytes = e.name();
+                let tag = name_bytes.as_ref();
+                if tag.eq_ignore_ascii_case(b"track") {
+                    let attrs = xml_attrs(&e, &reader);
+                    let id = attrs
+                        .get("id")
+                        .cloned()
+                        .unwrap_or_else(|| format!("track{}", tracks.len() + 1));
+                    let name = attrs.get("name").cloned().unwrap_or_else(|| id.clone());
+                    let laps = map_attr_f32(&attrs, "laps").unwrap_or(2.0) as i32;
+                    let radius = map_attr_f32(&attrs, "radius").unwrap_or(40.0);
+                    current = Some(PendingTrack {
+                        id,
+                        name,
+                        laps,
+                        radius,
+                        start: V3::default(),
+                        find: None,
+                        subtracks: Vec::new(),
+                        active_subtrack: None,
+                        section: RacePointsSection::None,
+                    });
+                } else if let Some(track) = current.as_mut() {
+                    if tag.eq_ignore_ascii_case(b"subtrack") {
+                        let attrs = xml_attrs(&e, &reader);
+                        let index = track.subtracks.len();
+                        let id = attrs
+                            .get("id")
+                            .cloned()
+                            .unwrap_or_else(|| format!("sub{}", index + 1));
+                        let name = attrs.get("name").cloned().unwrap_or_else(|| id.clone());
+                        let image = attrs
+                            .get("image")
+                            .cloned()
+                            .unwrap_or_else(|| format!("tracks/{}.png", track.id));
+                        let overlay_image = attrs
+                            .get("overlayImage")
+                            .cloned()
+                            .unwrap_or_else(|| format!("tracks/{}_overlay.png", track.id));
+                        track.subtracks.push(RaceSubtrack {
+                            id,
+                            name,
+                            image,
+                            overlay_image,
+                            checkpoints: Vec::new(),
+                            overlay: Vec::new(),
+                            path: Vec::new(),
+                        });
+                        track.active_subtrack = Some(index);
+                        track.section = RacePointsSection::None;
+                    } else if tag.eq_ignore_ascii_case(b"checkpoints") {
+                        track.section = RacePointsSection::Checkpoints;
+                    } else if tag.eq_ignore_ascii_case(b"overlay") {
+                        track.section = RacePointsSection::Overlay;
+                    } else if tag.eq_ignore_ascii_case(b"path") {
+                        track.section = RacePointsSection::Path;
+                    } else if tag.eq_ignore_ascii_case(b"start") {
+                        let attrs = xml_attrs(&e, &reader);
+                        if let Some(pos) = map_point(&attrs) {
+                            track.start = pos;
+                        }
+                    } else if tag.eq_ignore_ascii_case(b"find") {
+                        let attrs = xml_attrs(&e, &reader);
+                        if let Some(pos) = map_point(&attrs) {
+                            track.find = Some(pos);
+                        }
+                    } else if tag.eq_ignore_ascii_case(b"checkpoint")
+                        && track.section == RacePointsSection::Checkpoints
+                    {
+                        let attrs = xml_attrs(&e, &reader);
+                        if let Some(pos) = map_point(&attrs) {
+                            let r = map_attr_f32(&attrs, "r").unwrap_or(8.0);
+                            let sub = ensure_active_subtrack(
+                                &mut track.subtracks,
+                                &mut track.active_subtrack,
+                                &track.id,
+                            );
+                            sub.checkpoints.push(RaceCheckpoint { pos, r });
+                        }
+                    } else if tag.eq_ignore_ascii_case(b"point") {
+                        let attrs = xml_attrs(&e, &reader);
+                        if let Some(pos) = map_point(&attrs) {
+                            match track.section {
+                                RacePointsSection::Overlay => {
+                                    let sub = ensure_active_subtrack(
+                                        &mut track.subtracks,
+                                        &mut track.active_subtrack,
+                                        &track.id,
+                                    );
+                                    sub.overlay.push(pos);
+                                }
+                                RacePointsSection::Path => {
+                                    let sub = ensure_active_subtrack(
+                                        &mut track.subtracks,
+                                        &mut track.active_subtrack,
+                                        &track.id,
+                                    );
+                                    sub.path.push(pos);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::Empty(e)) => {
+                let name_bytes = e.name();
+                let tag = name_bytes.as_ref();
+                if let Some(track) = current.as_mut() {
+                    if tag.eq_ignore_ascii_case(b"start") {
+                        let attrs = xml_attrs(&e, &reader);
+                        if let Some(pos) = map_point(&attrs) {
+                            track.start = pos;
+                        }
+                    } else if tag.eq_ignore_ascii_case(b"find") {
+                        let attrs = xml_attrs(&e, &reader);
+                        if let Some(pos) = map_point(&attrs) {
+                            track.find = Some(pos);
+                        }
+                    } else if tag.eq_ignore_ascii_case(b"checkpoint")
+                        && track.section == RacePointsSection::Checkpoints
+                    {
+                        let attrs = xml_attrs(&e, &reader);
+                        if let Some(pos) = map_point(&attrs) {
+                            let r = map_attr_f32(&attrs, "r").unwrap_or(8.0);
+                            let sub = ensure_active_subtrack(
+                                &mut track.subtracks,
+                                &mut track.active_subtrack,
+                                &track.id,
+                            );
+                            sub.checkpoints.push(RaceCheckpoint { pos, r });
+                        }
+                    } else if tag.eq_ignore_ascii_case(b"point") {
+                        let attrs = xml_attrs(&e, &reader);
+                        if let Some(pos) = map_point(&attrs) {
+                            match track.section {
+                                RacePointsSection::Overlay => {
+                                    let sub = ensure_active_subtrack(
+                                        &mut track.subtracks,
+                                        &mut track.active_subtrack,
+                                        &track.id,
+                                    );
+                                    sub.overlay.push(pos);
+                                }
+                                RacePointsSection::Path => {
+                                    let sub = ensure_active_subtrack(
+                                        &mut track.subtracks,
+                                        &mut track.active_subtrack,
+                                        &track.id,
+                                    );
+                                    sub.path.push(pos);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::End(e)) => {
+                let name_bytes = e.name();
+                let tag = name_bytes.as_ref();
+                if tag.eq_ignore_ascii_case(b"track") {
+                    if let Some(mut pending) = current.take() {
+                        if pending.subtracks.is_empty() {
+                            let _ = ensure_active_subtrack(
+                                &mut pending.subtracks,
+                                &mut pending.active_subtrack,
+                                &pending.id,
+                            );
+                        }
+                        let mut track = RaceTrack {
+                            id: pending.id,
+                            name: pending.name,
+                            laps: pending.laps,
+                            radius: pending.radius,
+                            start: pending.start,
+                            find: pending.find.unwrap_or(pending.start),
+                            subtrack_name: String::new(),
+                            image: String::new(),
+                            overlay_image: String::new(),
+                            checkpoints: Vec::new(),
+                            overlay: Vec::new(),
+                            path: Vec::new(),
+                            subtracks: pending.subtracks,
+                            active_subtrack: 0,
+                        };
+                        track.load_subtrack(0);
+                        tracks.push(track);
+                    }
+                } else if let Some(track) = current.as_mut() {
+                    if tag.eq_ignore_ascii_case(b"subtrack") {
+                        track.active_subtrack = None;
+                        track.section = RacePointsSection::None;
+                    } else if tag.eq_ignore_ascii_case(b"checkpoints")
+                        || tag.eq_ignore_ascii_case(b"overlay")
+                        || tag.eq_ignore_ascii_case(b"path")
+                    {
+                        track.section = RacePointsSection::None;
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
         }
-
-        let mut track = RaceTrack {
-            id,
-            name,
-            laps,
-            radius,
-            start,
-            find,
-            subtrack_name: String::new(),
-            image: String::new(),
-            overlay_image: String::new(),
-            checkpoints: Vec::new(),
-            overlay: Vec::new(),
-            path: Vec::new(),
-            subtracks,
-            active_subtrack: 0,
-        };
-        track.load_subtrack(0);
-        tracks.push(track);
     }
     tracks
 }

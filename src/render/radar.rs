@@ -100,9 +100,10 @@ pub(crate) fn generate_map_radar_png(app: &AppState) -> Result<PathBuf, String> 
     let mut color_texture = 0;
     let mut depth_buffer = 0;
     unsafe {
-        let mut internal = get_internal_gl();
-        internal.flush();
-        drop(internal);
+        {
+            let mut internal = get_internal_gl();
+            internal.flush();
+        }
 
         gl::GetIntegerv(gl::FRAMEBUFFER_BINDING, &mut previous_framebuffer);
         gl::GenFramebuffers(1, &mut framebuffer);

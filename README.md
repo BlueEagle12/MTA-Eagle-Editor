@@ -2,7 +2,7 @@
 
 **A native 3D world and asset editor for Multi Theft Auto: San Andreas.**
 
-[![Release](https://img.shields.io/badge/release-v0.1.8-2563eb)](https://github.com/BlueEagle12/MTA-Eagle-Editor/releases)
+[![Release](https://img.shields.io/badge/release-v0.1.9-2563eb)](https://github.com/BlueEagle12/MTA-Eagle-Editor/releases)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-4b5563)](#download)
 [![License](https://img.shields.io/badge/license-GPL--3.0-green)](LICENSE)
 
@@ -11,9 +11,13 @@ the complete map, inspect and edit RenderWare assets, build LODs, repair common
 asset problems, configure lighting and physics, and save the result back to the
 resource without moving between several separate tools.
 
-## What’s new in 0.1.7
+## What’s new in 0.1.9
 
-- Added resizable side panels across all tabs, with widths remembered per tab during the session.
+- Improved the 3D model editor with dual-pass high-contrast wireframe edges, translucent face selection and hover highlights, Z-fighting elimination, accurate close-range picking, and `Alt+Click` loop select.
+- Added Blender-inspired model and map editor shortcuts (`E` extrude, `G`/`R` move/rotate, `Shift+D` duplicate, `End` drop to ground, `Alt+R` reset rotation, `Shift+Tab` snap toggle, `F` focus).
+- Added interactive Vehicle Photo Mode: click doors, hood, trunk/tailgate, and headlights/taillights to smoothly open/close or toggle them.
+- Fixed a wide set of editor UI, input-routing, undo/redo, dirty-tracking, and `Save As` workflow issues across all tabs.
+- See [CHANGELOG.md](CHANGELOG.md) for the complete list of changes.
 
 > [!IMPORTANT]
 > Eagle Editor is an early public release. Keep a backup or use version control for
@@ -66,8 +70,8 @@ code-signed. Verify the archive checksum below before choosing **Run anyway**.
 The Linux build requires an x86-64 desktop with X11 and OpenGL drivers.
 
 ```bash
-tar -xzf EagleEditor-v0.1.8-linux-x86_64.tar.gz
-cd EagleEditor-v0.1.8-linux-x86_64
+tar -xzf EagleEditor-v0.1.9-linux-x86_64.tar.gz
+cd EagleEditor-v0.1.9-linux-x86_64
 chmod +x EagleEditor
 ./EagleEditor
 ```
@@ -90,7 +94,7 @@ the user-local Eagle Editor preferences and can be changed later in the editor's
 Preferences dialog.
 
 Drag the divider beside a panel to adjust its width and the space available to
-the viewport. Each tab remembers its widths during the editor session.
+the viewport. Each tab remembers its widths in user preferences.
 
 ## Build from source
 

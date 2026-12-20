@@ -631,23 +631,28 @@ pub(crate) fn has_material_previews() -> bool {
 pub(crate) fn set_material_preview_view(camera_to_world: Mat4) {
     PLUGINS.with(|s| s.borrow_mut().camera_to_world = camera_to_world.to_cols_array());
 }
-pub(crate) fn bind_material_preview(texture: u32, lightmap: u32) {
+pub(crate) fn bind_material_preview(texture: u32, lightmap: u32) -> bool {
     PLUGINS.with(|s| {
         let s = s.borrow();
+        if s.materials.is_empty() {
+            return false;
+        }
         unsafe {
             let mut current = 0;
             gl::GetIntegerv(gl::CURRENT_PROGRAM, &mut current);
-            // Pointlight/bake/vehicle passes own their own shaders.
-            if current != 0 && !s.programs.values().any(|p| p.id == current as u32) {
-                return;
+            let owned = current != 0 && s.programs.values().any(|p| p.id == current as u32);
+            // Pointlight/bake/vehicle/world passes own their own shaders.
+            if current != 0 && !owned && !s.materials.contains_key(&texture) {
+                return false;
             }
             let Some(material) = s.materials.get(&texture) else {
-                if current != 0 {
+                if owned {
                     gl::UseProgram(0);
+                    gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
                 }
-                gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
-                return;
+                return false;
             };
+            mark_world_shader_unbound();
             gl::UseProgram(material.program);
             for (unit, (target, id)) in material.textures.iter().enumerate() {
                 gl::ActiveTexture(gl::TEXTURE0 + if unit == 0 { 12 } else { unit as u32 });
@@ -680,8 +685,9 @@ pub(crate) fn bind_material_preview(texture: u32, lightmap: u32) {
                 _ => gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA),
             }
             gl::ActiveTexture(gl::TEXTURE0);
+            true
         }
-    });
+    })
 }
 pub(crate) fn reset_material_preview() {
     PLUGINS.with(|s| {

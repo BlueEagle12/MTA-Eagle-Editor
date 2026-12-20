@@ -3132,7 +3132,7 @@ pub(crate) fn icon_button(
 }
 
 pub(crate) fn toolbar_contains(mouse: Vec2) -> bool {
-    (0..7).any(|slot| toolbar_button_rect(slot).contains(mouse))
+    (0..8).any(|slot| toolbar_button_rect(slot).contains(mouse))
         || snap_mode_rect().contains(mouse)
         || file_save_rect().contains(mouse)
         || load_resource_rect().contains(mouse)
@@ -3420,6 +3420,7 @@ pub(crate) fn switch_app_tab(app: &mut AppState, tab: AppTab) {
     }
     if app.active_tab == AppTab::Validation {
         app.asset_optimization_menu_open = false;
+        app.dff_repair_menu_open = false;
     }
     if app.active_tab == AppTab::Vehicles {
         if app.vehicle_browser.photo_mode {
@@ -3654,7 +3655,7 @@ pub(crate) fn handle_toolbar_click(app: &mut AppState, mouse: Vec2) -> bool {
         return false;
     }
     if !is_mouse_button_pressed(MouseButton::Left) {
-        return true;
+        return open_file_menu && file_actions_menu_bounds().contains(mouse);
     }
     if compact_file_actions() && file_actions_overflow_rect().contains(mouse) {
         app.file_actions_menu_open = !app.file_actions_menu_open;
@@ -3695,6 +3696,17 @@ pub(crate) fn handle_toolbar_click(app: &mut AppState, mouse: Vec2) -> bool {
         if has_selection && !selected_deleted {
             if app.active_tab == AppTab::Lights {
                 duplicate_selected_light(app);
+            } else if app.active_tab == AppTab::Water {
+                duplicate_water_plane(app);
+            } else if app.active_tab == AppTab::Cull {
+                duplicate_cull_zone(app);
+            } else if app.active_tab == AppTab::Editing {
+                if matches!(app.editing.asset, Some(EditingAsset::Col(_))) {
+                    let before = editing_history_snapshot(app);
+                    if editing_duplicate_selected_col_primitive(app) {
+                        commit_editing_history(app, "Duplicate COL Primitive", before);
+                    }
+                }
             } else {
                 duplicate_selected(app);
             }
@@ -3703,6 +3715,50 @@ pub(crate) fn handle_toolbar_click(app: &mut AppState, mouse: Vec2) -> bool {
         if has_selection {
             if app.active_tab == AppTab::Lights {
                 delete_selected_light(app);
+            } else if app.active_tab == AppTab::Water {
+                delete_water_plane(app);
+            } else if app.active_tab == AppTab::Cull {
+                delete_cull_zone(app);
+            } else if app.active_tab == AppTab::Editing {
+                match app.editing.asset.as_ref() {
+                    Some(EditingAsset::Dff(dff)) if dff.select_mode == EditingSelectMode::Vertex => {
+                        let before = editing_history_snapshot(app);
+                        editing_delete_selected_dff_vertex(app);
+                        commit_editing_history(app, "Delete DFF Vertex", before);
+                    }
+                    Some(EditingAsset::Dff(dff)) if dff.select_mode == EditingSelectMode::Edge => {
+                        let before = editing_history_snapshot(app);
+                        editing_delete_selected_dff_edge(app);
+                        commit_editing_history(app, "Delete DFF Edge", before);
+                    }
+                    Some(EditingAsset::Dff(_)) => {
+                        let before = editing_history_snapshot(app);
+                        editing_delete_selected_dff_face(app);
+                        commit_editing_history(app, "Delete DFF Face", before);
+                    }
+                    Some(EditingAsset::Col(col)) if col.selected_primitive.is_some() => {
+                        let before = editing_history_snapshot(app);
+                        if editing_delete_selected_col_primitive(app) {
+                            commit_editing_history(app, "Delete COL Primitive", before);
+                        }
+                    }
+                    Some(EditingAsset::Col(col)) if col.select_mode == EditingSelectMode::Edge => {
+                        let before = editing_history_snapshot(app);
+                        editing_delete_selected_col_edge(app);
+                        commit_editing_history(app, "Delete COL Edge", before);
+                    }
+                    Some(EditingAsset::Col(col)) if col.select_mode == EditingSelectMode::Vertex => {
+                        let before = editing_history_snapshot(app);
+                        editing_delete_selected_col_vertex(app);
+                        commit_editing_history(app, "Delete COL Vertex", before);
+                    }
+                    Some(EditingAsset::Col(_)) => {
+                        let before = editing_history_snapshot(app);
+                        editing_delete_selected_col_face(app);
+                        commit_editing_history(app, "Delete COL Face", before);
+                    }
+                    _ => {}
+                }
             } else if selected_deleted {
                 restore_selected(app);
             } else {
@@ -4425,7 +4481,13 @@ pub(crate) fn ray_aabb(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<
     Some(t_min.max(0.0))
 }
 
-pub(crate) fn ray_triangle(origin: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
+pub(crate) fn ray_triangle_with_facing(
+    origin: Vec3,
+    dir: Vec3,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+) -> Option<(f32, bool)> {
     let edge1 = b - a;
     let edge2 = c - a;
     let h = dir.cross(edge2);
@@ -4445,7 +4507,17 @@ pub(crate) fn ray_triangle(origin: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -
         return None;
     }
     let t = inv_det * edge2.dot(q);
-    if t > 0.0001 { Some(t) } else { None }
+    // RenderWare / GTA:SA triangles are wound CW for front-facing (`gl::FrontFace(gl::CW)`),
+    // which corresponds to `det < 0.0` in right-handed coordinates.
+    if t > 0.0001 {
+        Some((t, det < 0.0))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn ray_triangle(origin: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
+    ray_triangle_with_facing(origin, dir, a, b, c).map(|(t, _)| t)
 }
 
 pub(crate) fn ray_mesh_triangles(origin: Vec3, dir: Vec3, mesh: &RenderMesh) -> Option<f32> {
@@ -4494,19 +4566,16 @@ pub(crate) fn ray_collision_triangles(
     best.map(|idx| (idx, best_t))
 }
 
-pub(crate) fn viewport_ray(app: &AppState, viewport: Rect, mouse: Vec2) -> Option<(Vec3, Vec3)> {
+pub(crate) fn viewport_ray_for_camera(
+    camera: &CameraState,
+    active_tab: AppTab,
+    viewport: Rect,
+    mouse: Vec2,
+) -> Option<(Vec3, Vec3)> {
     if !viewport.contains(mouse) {
         return None;
     }
-    let (forward, _) = camera_vectors(&app.camera);
-    let projection = Mat4::perspective_rh_gl(
-        70.0_f32.to_radians(),
-        viewport.w / viewport.h.max(1.0),
-        1.0,
-        16000.0,
-    );
-    let view = Mat4::look_at_rh(app.camera.pos, app.camera.pos + forward, Vec3::Z);
-    let inv = (projection * view).inverse();
+    let inv = view_projection_for_camera(camera, active_tab, viewport).inverse();
     let x = ((mouse.x - viewport.x) / viewport.w) * 2.0 - 1.0;
     let y = 1.0 - ((mouse.y - viewport.y) / viewport.h) * 2.0;
     let near = inv.project_point3(vec3(x, y, -1.0));
@@ -4519,16 +4588,115 @@ pub(crate) fn viewport_ray(app: &AppState, viewport: Rect, mouse: Vec2) -> Optio
     }
 }
 
-pub(crate) fn view_projection(app: &AppState, viewport: Rect) -> Mat4 {
-    let (forward, _) = camera_vectors(&app.camera);
+pub(crate) fn viewport_ray(app: &AppState, viewport: Rect, mouse: Vec2) -> Option<(Vec3, Vec3)> {
+    viewport_ray_for_camera(&app.camera, app.active_tab, viewport, mouse)
+}
+
+pub(crate) fn view_projection_for_camera(
+    camera: &CameraState,
+    active_tab: AppTab,
+    viewport: Rect,
+) -> Mat4 {
+    let (forward, _) = camera_vectors(camera);
+    let near_clip = camera_near_clip_for_tab(active_tab);
     let projection = Mat4::perspective_rh_gl(
         70.0_f32.to_radians(),
         viewport.w / viewport.h.max(1.0),
-        1.0,
+        near_clip,
         16000.0,
     );
-    let view = Mat4::look_at_rh(app.camera.pos, app.camera.pos + forward, Vec3::Z);
+    let view = Mat4::look_at_rh(camera.pos, camera.pos + forward, Vec3::Z);
     projection * view
+}
+
+pub(crate) fn view_projection(app: &AppState, viewport: Rect) -> Mat4 {
+    view_projection_for_camera(&app.camera, app.active_tab, viewport)
+}
+
+/// Projects a 3D world segment to 2D viewport coordinates, clipping against the
+/// camera near plane so long edges remain pickable when one endpoint is behind
+/// the camera. Returns `(screen_a, screen_b, t0, t1, wa, wb)` where `t0..=t1`
+/// is the retained fraction along `a -> b` and `(wa, wb)` are the clip-space `w`
+/// depths of the clipped endpoints for perspective-correct interpolation.
+pub(crate) fn project_world_segment_for_camera(
+    camera: &CameraState,
+    active_tab: AppTab,
+    viewport: Rect,
+    a: Vec3,
+    b: Vec3,
+) -> Option<(Vec2, Vec2, f32, f32, f32, f32)> {
+    let vp = view_projection_for_camera(camera, active_tab, viewport);
+    let mut ca = vp * vec4(a.x, a.y, a.z, 1.0);
+    let mut cb = vp * vec4(b.x, b.y, b.z, 1.0);
+    // OpenGL clip space near plane: z >= -w  <=>  z + w >= 0.
+    let da = ca.z + ca.w;
+    let db = cb.z + cb.w;
+    if da < 0.0 && db < 0.0 {
+        return None;
+    }
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+    if da < 0.0 {
+        let denom = da - db;
+        if denom.abs() < 1e-7 {
+            return None;
+        }
+        let t = (da / denom).clamp(0.0, 1.0);
+        ca = ca.lerp(cb, t);
+        t0 = t;
+    } else if db < 0.0 {
+        let denom = da - db;
+        if denom.abs() < 1e-7 {
+            return None;
+        }
+        let t = (da / denom).clamp(0.0, 1.0);
+        cb = ca.lerp(cb, t);
+        t1 = t;
+    }
+    if ca.w <= 1e-5 || cb.w <= 1e-5 {
+        return None;
+    }
+    let ndc_a = ca.truncate() / ca.w;
+    let ndc_b = cb.truncate() / cb.w;
+    if (ndc_a.z > 1.0 && ndc_b.z > 1.0) || (ndc_a.z < -1.001 && ndc_b.z < -1.001) {
+        return None;
+    }
+    let to_screen = |ndc: Vec3| {
+        vec2(
+            viewport.x + (ndc.x + 1.0) * 0.5 * viewport.w,
+            viewport.y + (1.0 - ndc.y) * 0.5 * viewport.h,
+        )
+    };
+    Some((to_screen(ndc_a), to_screen(ndc_b), t0, t1, ca.w, cb.w))
+}
+
+pub(crate) fn project_world_segment_to_screen(
+    app: &AppState,
+    viewport: Rect,
+    a: Vec3,
+    b: Vec3,
+) -> Option<(Vec2, Vec2, f32, f32, f32, f32)> {
+    project_world_segment_for_camera(&app.camera, app.active_tab, viewport, a, b)
+}
+
+/// Converts a 2D screen-space interpolation parameter `screen_t` along a
+/// clipped segment with clip-space depths `(wa, wb)` and original segment range
+/// `[t0, t1]` into the perspective-correct 3D parameter along the original edge.
+pub(crate) fn perspective_correct_segment_t(
+    screen_t: f32,
+    t0: f32,
+    t1: f32,
+    wa: f32,
+    wb: f32,
+) -> f32 {
+    let s = screen_t.clamp(0.0, 1.0);
+    let denom = (1.0 - s) * wb + s * wa;
+    let local_t = if denom.abs() > 1e-7 {
+        ((s * wa) / denom).clamp(0.0, 1.0)
+    } else {
+        s
+    };
+    t0 + (t1 - t0) * local_t
 }
 
 pub(crate) fn world_to_screen(app: &AppState, viewport: Rect, world: Vec3) -> Option<Vec2> {
@@ -7639,12 +7807,6 @@ pub(crate) fn update_dropped_resource_files(app: &mut AppState) -> bool {
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("blend"))
             {
                 start_blender_import(app, path);
-            } else if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.eq_ignore_ascii_case("Light_List.xml"))
-            {
-                import_lights_from_path(app, &path);
             } else if path
                 .extension()
                 .and_then(|ext| ext.to_str())

@@ -770,10 +770,6 @@ fn generate_preview(app: &mut AppState) {
 }
 
 fn save_tracks(app: &mut AppState) {
-    if app.race.tracks.is_empty() {
-        app.status_message = "No tracks to save".to_string();
-        return;
-    }
     match save_race_tracks(
         &app.root,
         &app.race.tracks,
@@ -1478,8 +1474,10 @@ fn draw_race_left_panel(app: &AppState) {
         return;
     }
 
-    let start = app.race.track_scroll.floor() as usize;
-    let end = (start + race_track_visible_rows()).min(app.race.tracks.len());
+    let visible = race_track_visible_rows();
+    let max_start = app.race.tracks.len().saturating_sub(visible);
+    let start = (app.race.track_scroll.floor().max(0.0) as usize).min(max_start);
+    let end = (start + visible).min(app.race.tracks.len());
     for (vis, idx) in (start..end).enumerate() {
         let Some(track) = app.race.tracks.get(idx) else {
             break;
@@ -1680,7 +1678,7 @@ fn draw_race_right_panel(app: &AppState) {
             ui_accent(),
         );
         let cursor = clamp_char_boundary(&edit.buffer, edit.cursor);
-        let visible = ellipsize_width(&edit.buffer, 22, edit_rect.w - 14.0);
+        let visible = ellipsize_width(&edit.buffer, 16, edit_rect.w - 14.0);
         ui_text(&app.ui_font, &visible, edit_rect.x + 7.0, sub_y, WHITE);
         if (get_time() * 2.0) as i32 % 2 == 0 {
             let prefix = &edit.buffer[..cursor];
@@ -1752,8 +1750,10 @@ fn draw_race_right_panel(app: &AppState) {
     };
     let mode = app.race.place_mode;
     let count = active_len(track, mode);
-    let start = app.race.list_scroll.floor() as usize;
-    let end = (start + race_visible_rows()).min(count);
+    let visible = race_visible_rows();
+    let max_start = count.saturating_sub(visible);
+    let start = (app.race.list_scroll.floor().max(0.0) as usize).min(max_start);
+    let end = (start + visible).min(count);
     for (vis, idx) in (start..end).enumerate() {
         let row_y = list.y + 24.0 + vis as f32 * 22.0;
         let selected = app.race.selected_point == Some(idx);
@@ -2009,10 +2009,15 @@ pub(crate) fn draw_race_2d_editor(app: &AppState) {
         }
     }
 
+    let mode_label = if app.race.place_mode == RacePlaceMode::Checkpoint {
+        "checkpoints"
+    } else {
+        "outline points"
+    };
     ui_text(
         &app.ui_font,
         &format!(
-            "2D Radar Editor — outline points  |  zoom {:.1}x  (scroll to zoom, click to add/move, checkpoints are locked)",
+            "2D Radar Editor — {mode_label}  |  zoom {:.1}x  (scroll to zoom, click/drag to add or move)",
             app.race.radar_2d_zoom.max(1.0)
         ),
         view.x + 2.0,
@@ -2316,9 +2321,11 @@ pub(crate) fn handle_race_2d(app: &mut AppState, mouse: Vec2) -> bool {
         app.race.radar_2d_dragging = false;
         app.race.radar_2d_drag_before = None;
         if app.race.radar_2d {
-            app.status_message =
-                "2D radar editor on — checkpoints are visible; click to edit outline points"
-                    .to_string();
+            app.status_message = if app.race.place_mode == RacePlaceMode::Checkpoint {
+                "2D radar editor on — click/drag to add or move checkpoints".to_string()
+            } else {
+                "2D radar editor on — click/drag to add or move outline points".to_string()
+            };
         } else {
             app.status_message = "2D radar editor off".to_string();
         }
@@ -2402,7 +2409,7 @@ pub(crate) fn handle_race_2d(app: &mut AppState, mouse: Vec2) -> bool {
                 return true;
             }
             // Grab an existing outline point, else insert a new one on the
-            // nearest segment (checkpoints stay locked as reference geometry).
+            // nearest segment.
             if pick_overlay_point_2d(app, view, mouse) {
                 app.race.place_mode = RacePlaceMode::Overlay;
                 app.race.radar_2d_drag_before = selected_overlay_drag_start(app);
